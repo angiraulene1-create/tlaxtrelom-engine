@@ -108,12 +108,13 @@ cargo run -p tlaxtrelom-core --bin tlaxtrelom -- --stereo
 make -C native/tlaxtrelom-geometry test
 make -C native/tlaxtrelom-spatial test
 make -C native/tlaxtrelom-harmonyos test
-cargo test -p tlaxtrelom-core --all-features   # 128 pruebas, 4 de GPU en --ignored
+cargo test -p tlaxtrelom-core --all-features   # 143 pruebas, 4 de GPU en --ignored
 
 # 5. Herramientas de autoría
 (cd python && python3 -m tlaxtrelom_tools.cli selftest)
 (cd tools/tlaxtrelom-ts && node src/cli.ts selftest)
 lua script/tests/run.lua
+cargo run -p tlaxtrelom-core --bin tlaxtrelom -- --edit --scene mi-escena.tlxscene
 
 # 6. Matriz completa (fmt, clippy, C++/C/HarmonyOS, shaders SPIR-V, Rust,
 #    C#, Go, Python, Lua, Node, selftest, packaging y enlaces de docs)
@@ -141,6 +142,8 @@ cualquier otro flag es un error duro, nunca un *silent ignore*.
 | Flag | Qué hace |
 |---|---|
 | `--windowed` / `--stereo` / `--headless` / `--selftest` | modo de ejecución (ventana, estéreo side-by-side, sin GPU) |
+| `--scene <archivo>` | carga una escena `.tlxscene` en la ventana (formato TLXSC, ver `docs/`) |
+| `--edit` | editor de escenas: `Tab` seleccionar, click-derecho seleccionar y arrastrar gizmo, `1/2/3` mover/rotar/escalar, `B` cambiar pincel, `N` crear, `X` borrar, `Z` undo, `O` guardar; con una ruta inexistente arranca escena nueva |
 | `--sim-hz <Hz>` | frecuencia de simulación [30, 480] (120) |
 | `--fps <Hz>` | tasa objetivo de presentación (120) |
 | `--ipd-mm <mm>` | distancia interpupilar (63) |
