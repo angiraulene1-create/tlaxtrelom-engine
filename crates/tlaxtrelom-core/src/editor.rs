@@ -7,10 +7,11 @@
 //! malla cuando algo cambia. Así la lógica de selección, gizmos y undo es
 //! testeable headless, igual que el `SceneDocument` que edita.
 //!
-//! Modelo de edición: un objeto seleccionado, tres modos de gizmo
-//! ([`GizmoMode`]) y un *pincel* ([`PrimitiveKind`]) para crear. Un arrastre
-//! completo (begin→stroke*→end) es **una** entrada de undo, no una por cada
-//! evento de ratón.
+//! Modelo de edición: un **grupo** de objetos seleccionados (gizmo único en su
+//! centroide, arrastre grupal), tres modos de gizmo ([`GizmoMode`]) y un
+//! *pincel* ([`PrimitiveKind`]) para crear. Un arrastre completo
+//! (begin→stroke*→end) es **una** entrada de undo, no una por cada evento de
+//! ratón, y [`Editor::redo`] rehace exactamente esa unidad.
 
 use crate::mesh::{push_box, push_tri, MeshVertex};
 use crate::scene::{PrimitiveKind, SceneDocument, SceneObject};
@@ -113,14 +114,20 @@ fn push_cone(
 }
 
 /// Geometría del gizmo del objeto `o` en espacio de mundo, con índices desde
-/// cero. Barras simétricas por eje (visibles desde cualquier ángulo, sin quads
-/// a filo), cubo central según modo, y puntas: conos (mover), anillo de
-/// cubos en XZ (rotar) o cubos en los extremos (escalar).
+/// cero. Equivale a [`gizmo_at`] en su centro y radio.
 pub fn gizmo_geometry(o: &SceneObject, mode: GizmoMode) -> (Vec<MeshVertex>, Vec<u16>) {
     let (_, radius) = o.bound();
+    gizmo_at(o.position, radius, mode)
+}
+
+/// Gizmo anclado en `center` con alcance según `radius`. Barras simétricas por
+/// eje (visibles desde cualquier ángulo, sin quads a filo), cubo central según
+/// modo, y puntas: conos (mover), anillo de cubos en XZ (rotar) o cubos en los
+/// extremos (escalar).
+pub fn gizmo_at(center: [f32; 3], radius: f32, mode: GizmoMode) -> (Vec<MeshVertex>, Vec<u16>) {
     let len = (radius * 1.8).clamp(0.45, 6.0);
     let th = (len * 0.055).max(0.02);
-    let c = o.position;
+    let c = center;
     let mut v = Vec::new();
     let mut i = Vec::new();
 
@@ -188,10 +195,14 @@ pub fn gizmo_geometry(o: &SceneObject, mode: GizmoMode) -> (Vec<MeshVertex>, Vec
 #[derive(Debug)]
 pub struct Editor {
     doc: SceneDocument,
-    selected: Option<usize>,
+    /// Selección ordenada y sin duplicados; vacía = nada seleccionado.
+    selected: Vec<usize>,
     mode: GizmoMode,
     brush: PrimitiveKind,
     undo: std::collections::VecDeque<SceneDocument>,
+    /// Inverso de `undo`: pila plana que **cualquier** edición nueva vacía
+    /// (tras un fork no hay redo honesto).
+    redo: Vec<SceneDocument>,
     /// Foto del documento al empezar el arrastre actual (`Some` entre
     /// `begin_stroke` y `end_stroke`).
     stroke: Option<SceneDocument>,
@@ -202,10 +213,11 @@ impl Editor {
     pub fn new(doc: SceneDocument) -> Self {
         Self {
             doc,
-            selected: None,
+            selected: Vec::new(),
             mode: GizmoMode::Move,
             brush: PrimitiveKind::Cube,
             undo: std::collections::VecDeque::new(),
+            redo: Vec::new(),
             stroke: None,
             dirty: false,
         }
@@ -215,8 +227,8 @@ impl Editor {
         &self.doc
     }
 
-    pub fn selected(&self) -> Option<usize> {
-        self.selected
+    pub fn selected(&self) -> &[usize] {
+        &self.selected
     }
 
     pub fn mode(&self) -> GizmoMode {
@@ -227,18 +239,34 @@ impl Editor {
         self.brush
     }
 
-    /// Geometría del gizmo de la selección actual, o `None` sin selección.
+    /// Geometría del gizmo de la selección: un solo puntero en el **centroide**
+    /// del grupo, con alcance por el radio mayor. `None` sin selección.
     pub fn gizmo(&self) -> Option<(Vec<MeshVertex>, Vec<u16>)> {
-        let i = self.selected?;
-        let o = self.doc.objects.get(i)?;
-        Some(gizmo_geometry(o, self.mode))
+        if self.selected.is_empty() {
+            return None;
+        }
+        let mut c = [0.0f32; 3];
+        let mut radius = 0.0f32;
+        for &i in &self.selected {
+            let o = self.doc.objects.get(i)?;
+            let (oc, or) = o.bound();
+            for (c, v) in c.iter_mut().zip(oc) {
+                *c += v;
+            }
+            radius = radius.max(or);
+        }
+        let n = self.selected.len() as f32;
+        for c in c.iter_mut() {
+            *c /= n;
+        }
+        Some(gizmo_at(c, radius, self.mode))
     }
 
     /// La malla que ve el host: documento horneado con realce **más** el
-    /// gizmo anclado al seleccionado. Si el presupuesto `u16` no admite el
+    /// gizmo anclado a la selección. Si el presupuesto `u16` no admite el
     /// gizmo, se hornea la escena sola: mejor sin puntero que escena truncada.
     pub fn bake_preview(&self) -> anyhow::Result<(Vec<MeshVertex>, Vec<u16>)> {
-        let (mut vertices, mut indices) = self.doc.bake(self.selected)?;
+        let (mut vertices, mut indices) = self.doc.bake(&self.selected)?;
         if let Some((gv, gi)) = self.gizmo() {
             let base = vertices.len();
             if base + gv.len() <= usize::from(u16::MAX) {
@@ -256,24 +284,74 @@ impl Editor {
     }
 
     pub fn select(&mut self, index: Option<usize>) {
-        let valid = index.filter(|i| *i < self.doc.objects.len());
-        if valid != self.selected {
-            self.selected = valid;
+        let next: Vec<usize> = index
+            .filter(|i| *i < self.doc.objects.len())
+            .map(|i| vec![i])
+            .unwrap_or_default();
+        if next != self.selected {
+            self.selected = next;
             self.dirty = true;
         }
     }
 
-    /// Recorre la selección con Tab: 0, 1, … , n−1, ninguna.
+    /// Alta o baja un índice del conjunto (el Shift+click del host).
+    pub fn toggle_selected(&mut self, index: usize) {
+        if index >= self.doc.objects.len() {
+            return;
+        }
+        match self.selected.binary_search(&index) {
+            Ok(p) => {
+                self.selected.remove(p);
+            }
+            Err(p) => self.selected.insert(p, index),
+        }
+        self.dirty = true;
+    }
+
+    pub fn select_all(&mut self) {
+        let all: Vec<usize> = (0..self.doc.objects.len()).collect();
+        if all != self.selected {
+            self.selected = all;
+            self.dirty = true;
+        }
+    }
+
+    /// Pulso del botón de selección del host. Con `additive` (Shift) alterna la
+    /// pertenencia y **no** inicia arrastre; sin él, acertar a un objeto ya
+    /// seleccionado mantiene el grupo para moverlo entero, otro objeto
+    /// reemplaza la selección, y fallar limpia. Devuelve si debe esperarse un
+    /// `end_stroke` al soltar.
+    pub fn press_select(&mut self, hit: Option<usize>, additive: bool) -> bool {
+        match hit {
+            Some(i) if additive => {
+                self.toggle_selected(i);
+                false
+            }
+            Some(i) => {
+                if !self.selected.contains(&i) {
+                    self.select(Some(i));
+                }
+                !self.selected.is_empty()
+            }
+            None => {
+                self.select(None);
+                false
+            }
+        }
+    }
+
+    /// Recorre la selección con Tab: 0, 1, … , n−1, ninguna. Con grupo de más
+    /// de un miembro, Tab vuelve a una selección unitaria desde el principio.
     pub fn select_next(&mut self) {
         let n = self.doc.objects.len();
         if n == 0 {
             self.select(None);
             return;
         }
-        let next = match self.selected {
-            Some(i) if i + 1 < n => Some(i + 1),
-            Some(_) => None,
-            None => Some(0),
+        let next = match self.selected.as_slice() {
+            [i] if *i + 1 < n => Some(i + 1),
+            [] => Some(0),
+            _ => None,
         };
         self.select(next);
     }
@@ -291,7 +369,8 @@ impl Editor {
         self.brush = self.brush.next();
     }
 
-    /// Añade el pincel actual en `at` y lo selecciona. Devuelve el índice.
+    /// Añade el pincel actual en `at` y selecciona solo ese objeto (el recién
+    /// creado es lo que querrás mover a continuación). Devuelve el índice.
     pub fn add_brush(&mut self, at: [f32; 3]) -> usize {
         self.push_undo();
         let idx = self.doc.objects.len();
@@ -302,18 +381,22 @@ impl Editor {
             scale: [1.0; 3],
             color: brush_color(self.brush),
         });
-        self.selected = Some(idx);
+        self.selected = vec![idx];
         self.dirty = true;
         idx
     }
 
+    /// Borra toda la selección de una: **una** entrada de undo recupera el
+    /// grupo completo.
     pub fn delete_selected(&mut self) -> bool {
-        let Some(i) = self.selected else {
+        if self.selected.is_empty() {
             return false;
-        };
+        }
         self.push_undo();
-        self.doc.objects.remove(i);
-        self.selected = None;
+        for &i in self.selected.iter().rev() {
+            self.doc.objects.remove(i);
+        }
+        self.selected.clear();
         self.dirty = true;
         true
     }
@@ -322,43 +405,60 @@ impl Editor {
         let Some(prev) = self.undo.pop_back() else {
             return false;
         };
-        self.doc = prev;
-        self.stroke = None;
-        if let Some(i) = self.selected {
-            if i >= self.doc.objects.len() {
-                self.selected = None;
-            }
-        }
-        self.dirty = true;
+        self.redo.push(std::mem::replace(&mut self.doc, prev));
+        self.after_history_jump();
         true
+    }
+
+    /// Inverso de [`Editor::undo`]; la pila se vacía con cualquier edición
+    /// nueva, así que el redo solo existe sobre el historial lineal vigente.
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push_back(std::mem::replace(&mut self.doc, next));
+        self.after_history_jump();
+        true
+    }
+
+    fn after_history_jump(&mut self) {
+        self.stroke = None;
+        self.selected.retain(|&i| i < self.doc.objects.len());
+        self.dirty = true;
     }
 
     pub fn undo_depth(&self) -> usize {
         self.undo.len()
     }
 
+    pub fn redo_depth(&self) -> usize {
+        self.redo.len()
+    }
+
     // ── Arrastre (gizmo) ──────────────────────────────────────────────────────
 
     /// Captura la foto previa al arrastre. Idempotente dentro del mismo.
     pub fn begin_stroke(&mut self) {
-        if self.stroke.is_none() && self.selected.is_some() {
+        if self.stroke.is_none() && !self.selected.is_empty() {
             self.stroke = Some(self.doc.clone());
         }
     }
 
-    /// Aplica el delta de ratón (píxeles) al objeto seleccionado según el
-    /// modo activo. `yaw` es el yaw de la cámara, para que el gizmo sea
-    /// relativo a la vista. Los cambios que romperían las invariantes del
-    /// documento se revierten: el editor nunca deja el documento inválido.
+    /// Aplica el delta de ratón (píxeles) a **toda** la selección según el modo
+    /// activo (mover/rotar/escalar en grupo). `yaw` es el yaw de la cámara,
+    /// para que el gizmo sea relativo a la vista. Si el resultado rompería las
+    /// invariantes de algún objeto, se revierte el golpe entero: el editor
+    /// nunca deja el documento inválido ni mueve a medias al grupo.
     pub fn stroke(&mut self, dx: f32, dy: f32, yaw: f32) {
-        let Some(i) = self.selected else {
+        if self.selected.is_empty() {
             return;
-        };
+        }
         if self.stroke.is_none() {
             self.begin_stroke();
         }
         let before = self.doc.clone();
-        {
+        let (s, c) = yaw.sin_cos();
+        for &i in &self.selected {
             let o = &mut self.doc.objects[i];
             match self.mode {
                 GizmoMode::Move => {
@@ -366,7 +466,6 @@ impl Editor {
                     // vector derecha; arrastrar hacia arriba (dy<0) aleja
                     // el objeto a lo largo del forward de la cámara.
                     // Mismo marco de vectores que el movimiento del jugador.
-                    let (s, c) = yaw.sin_cos();
                     const STEP: f32 = 0.02;
                     o.position[0] += dx * STEP * c - dy * STEP * s;
                     o.position[2] += -dx * STEP * s - dy * STEP * c;
@@ -376,19 +475,25 @@ impl Editor {
                     o.rotation[0] += dy * 0.005;
                 }
                 GizmoMode::Scale => {
+                    // Cada miembro escala sobre su propio centro: la
+                    // composición se ve igual que seleccionar de uno en uno.
                     let f = (1.0 - dy * 0.005).clamp(0.9, 1.1);
                     let m = o.scale_max();
                     let target = (m * f).clamp(0.001, 1000.0);
                     if m > 0.0 {
                         let k = target / m;
-                        for s in o.scale.iter_mut() {
-                            *s *= k;
+                        for axis in o.scale.iter_mut() {
+                            *axis *= k;
                         }
                     }
                 }
             }
         }
-        if self.doc.objects[i].validate().is_ok() {
+        let ok = self
+            .selected
+            .iter()
+            .all(|&i| self.doc.objects[i].validate().is_ok());
+        if ok {
             self.dirty = true;
         } else {
             self.doc = before;
@@ -414,6 +519,7 @@ impl Editor {
             self.undo.pop_front();
         }
         self.undo.push_back(snap);
+        self.redo.clear();
     }
 
     // ── Selección por rayo ────────────────────────────────────────────────────
@@ -578,16 +684,19 @@ mod tests {
         let mut e = editor(2);
         let idx = e.add_brush([1.0, 0.0, 2.0]);
         assert_eq!(idx, 2);
-        assert_eq!(e.selected(), Some(2));
+        assert_eq!(e.selected(), [2]);
 
         e.select(None);
         e.select_next();
-        assert_eq!(e.selected(), Some(0));
+        assert_eq!(e.selected(), [0]);
         e.select_next();
         e.select_next();
-        assert_eq!(e.selected(), Some(2));
+        assert_eq!(e.selected(), [2]);
         e.select_next();
-        assert_eq!(e.selected(), None, "Tab recorre y vuelve a sin-selección");
+        assert!(
+            e.selected().is_empty(),
+            "Tab recorre y vuelve a sin-selección"
+        );
 
         e.select(None);
         assert!(!e.delete_selected(), "sin selección no hay nada que borrar");
@@ -624,7 +733,7 @@ mod tests {
     #[test]
     fn bake_preview_appends_gizmo_only_with_selection() {
         let e = editor(2);
-        let plain = e.doc().bake(None).unwrap();
+        let plain = e.doc().bake(&[]).unwrap();
         assert_eq!(
             e.bake_preview().unwrap().0.len(),
             plain.0.len(),
@@ -696,5 +805,136 @@ mod tests {
         assert_eq!(v.len(), 2730 * 24);
         let maxidx = *i.iter().max().unwrap() as usize;
         assert!(maxidx < v.len());
+    }
+
+    // ── Multi-selección ───────────────────────────────────────────────────────
+
+    #[test]
+    fn toggle_builds_a_group_and_stroke_moves_it_as_a_whole() {
+        let mut e = editor(3); // cubos en z = 5, 10, 15
+        e.select(Some(0));
+        e.toggle_selected(2);
+        assert_eq!(e.selected(), [0, 2]);
+        e.toggle_selected(2);
+        assert_eq!(e.selected(), [0], "Shift otra vez baja del grupo");
+
+        e.toggle_selected(1);
+        let (z0, z1) = (
+            e.doc().objects[0].position[2],
+            e.doc().objects[1].position[2],
+        );
+        e.stroke(0.0, -100.0, 0.0); // dy<0 con yaw 0 = alejar en +z
+        let d0 = e.doc().objects[0].position[2] - z0;
+        let d1 = e.doc().objects[1].position[2] - z1;
+        assert!(d0 > 1.9 && d1 > 1.9, "el grupo entero se mueve parejo");
+        assert!((d0 - d1).abs() < 1e-5);
+        assert_eq!(
+            e.doc().objects[2].position[2],
+            15.0,
+            "el no seleccionado queda"
+        );
+    }
+
+    #[test]
+    fn press_select_keeps_the_group_when_hitting_a_member() {
+        let mut e = editor(3);
+        e.select(Some(0));
+        e.toggle_selected(2);
+        // Clic sobre el 0: el grupo {0,2} sobrevive para arrastrarlo entero.
+        assert!(e.press_select(Some(0), false));
+        assert_eq!(e.selected(), [0, 2]);
+        // Clic sobre el 1, fuera del grupo: reemplaza.
+        assert!(e.press_select(Some(1), false));
+        assert_eq!(e.selected(), [1]);
+        // Shift+clic sobre el 1: alternativamente sale, sin arrastre.
+        assert!(!e.press_select(Some(1), true));
+        assert!(e.selected().is_empty());
+        // Fallar limpia.
+        e.select(Some(1));
+        assert!(!e.press_select(None, false));
+        assert!(e.selected().is_empty());
+    }
+
+    #[test]
+    fn delete_removes_the_group_and_one_undo_restores_it() {
+        let mut e = editor(4);
+        e.select(Some(1));
+        e.toggle_selected(2);
+        e.toggle_selected(3);
+        assert!(e.delete_selected());
+        assert_eq!(e.doc().objects.len(), 1);
+        assert!(e.undo());
+        assert_eq!(
+            e.doc().objects.len(),
+            4,
+            "la borradura grupal es una sola entrada de undo"
+        );
+        assert!(e.selected().is_empty(), "borrar deja sin selección");
+    }
+
+    #[test]
+    fn gizmo_anchors_at_the_group_centroid() {
+        let mut e = editor(2); // cubos en [0,0.5,5] y [0,0.5,10]
+        e.select(Some(0));
+        e.toggle_selected(1);
+        let (v, _) = e.gizmo().unwrap();
+        let hub = [0.0f32, 0.5, 7.5];
+        let near = v
+            .iter()
+            .filter(|p| {
+                (p.position[0] - hub[0]).abs() < 0.5
+                    && (p.position[1] - hub[1]).abs() < 0.5
+                    && (p.position[2] - hub[2]).abs() < 0.5
+            })
+            .count();
+        assert!(near >= 4, "el hub del gizmo debe estar en el centroide");
+    }
+
+    // ── Redo ──────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn redo_walks_the_drag_back_forward_as_one_unit() {
+        let mut e = editor(1);
+        e.select(Some(0));
+        let start = e.doc().digest();
+        e.begin_stroke();
+        for _ in 0..12 {
+            e.stroke(3.0, -2.0, 0.4);
+        }
+        e.end_stroke();
+        let dragged = e.doc().digest();
+        assert_ne!(dragged, start);
+
+        assert!(e.undo());
+        assert_eq!(e.doc().digest(), start);
+        assert_eq!(e.redo_depth(), 1);
+        assert!(e.redo());
+        assert_eq!(e.doc().digest(), dragged, "rehace el arrastre de una");
+        assert_eq!(e.undo_depth(), 1);
+        assert!(!e.redo(), "sin pila no hay redo infinito");
+    }
+
+    #[test]
+    fn a_new_edit_clears_the_redo_stack() {
+        let mut e = editor(2);
+        e.select(Some(0));
+        assert!(!e.undo(), "sin historial no hay nada que deshacer");
+        e.stroke(10.0, 0.0, 0.0);
+        e.end_stroke();
+        assert!(e.undo());
+        assert_eq!(e.redo_depth(), 1);
+        e.add_brush([1.0, 1.0, 1.0]); // edición nueva → bifurcación honesta
+        assert_eq!(e.redo_depth(), 0, "con fork no hay redo que valer");
+        assert!(!e.redo());
+    }
+
+    #[test]
+    fn history_jumps_keep_selection_in_range() {
+        let mut e = editor(3);
+        e.select(Some(2));
+        e.add_brush([9.0, 0.0, 9.0]); // idx 3 seleccionado
+        assert_eq!(e.selected(), [3]);
+        assert!(e.undo()); // vuelve a 3 objetos
+        assert!(e.selected().is_empty(), "la selección huérfana se purga");
     }
 }

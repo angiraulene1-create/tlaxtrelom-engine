@@ -156,8 +156,8 @@ fixture.
 
 | Capa | Estado actual | Comando |
 |---|---|---|
-| Rust (`tlaxtrelom-core`, `--all-features`) | 148 pasan, 4 ignoradas | `cargo test -p tlaxtrelom-core --all-features` |
-| Rust (sin features) | 147 pasan | `cargo test -p tlaxtrelom-core` |
+| Rust (`tlaxtrelom-core`, `--all-features`) | 155 pasan, 4 ignoradas | `cargo test -p tlaxtrelom-core --all-features` |
+| Rust (sin features) | 154 pasan | `cargo test -p tlaxtrelom-core` |
 | Rust (`xtask`, empaquetado y validación de `packaging/`) | 18 pasan | `cargo test -p xtask` |
 | GPU offscreen (ignoradas, requieren hardware local) | 3 | `cargo test -- --ignored` |
 | Python | 49 pasan | `cd python && python3 -m unittest discover -s tests` |

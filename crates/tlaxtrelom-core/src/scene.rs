@@ -230,10 +230,11 @@ impl SceneDocument {
     /// Hornea el documento a la malla que dibuja el renderer.
     ///
     /// `selected` solo afecta al color (realce para la vista previa del
-    /// editor); la geometría es idéntica. Falla si el documento no valida o
-    /// si la malla cocida supera el presupuesto de índices `u16` de
-    /// `mesh.rs` — mejor un error accionable que truncar la escena en GPU.
-    pub fn bake(&self, selected: Option<usize>) -> Result<(Vec<MeshVertex>, Vec<u16>)> {
+    /// editor, uno o varios objetos); la geometría es idéntica. Falla si el
+    /// documento no valida o si la malla cocida supera el presupuesto de
+    /// índices `u16` de `mesh.rs` — mejor un error accionable que truncar la
+    /// escena en GPU.
+    pub fn bake(&self, selected: &[usize]) -> Result<(Vec<MeshVertex>, Vec<u16>)> {
         self.validate()?;
         let mut vertices: Vec<MeshVertex> = Vec::new();
         let mut indices: Vec<u16> = Vec::new();
@@ -246,7 +247,7 @@ impl SceneDocument {
                 );
             }
             let base = vertices.len() as u16;
-            let color = if selected == Some(i) {
+            let color = if selected.contains(&i) {
                 highlight(o.color)
             } else {
                 o.color
@@ -429,7 +430,7 @@ mod tests {
         // Mismo digest que `tlaxtrelom_tools.scene.starter_scene()`: si un
         // literal de la starter cambia, Python o Rust fallarán primero.
         assert_eq!(s.digest(), 0x7c74_be80_9530_47b0);
-        let (v, i) = s.bake(None).expect("horneable");
+        let (v, i) = s.bake(&[]).expect("horneable");
         assert!(v.len() < usize::from(u16::MAX));
         assert_eq!(i.len() % 3, 0);
         assert!(i.iter().all(|&k| (k as usize) < v.len()));
@@ -524,7 +525,7 @@ mod tests {
                 4096
             ],
         };
-        let err = s.bake(None).unwrap_err();
+        let err = s.bake(&[]).unwrap_err();
         assert!(err.to_string().contains("presupuesto"), "{err}");
     }
 
@@ -539,8 +540,8 @@ mod tests {
                 color: [0.1, 0.2, 0.3],
             }],
         };
-        let (plain, _) = s.bake(None).unwrap();
-        let (lit, _) = s.bake(Some(0)).unwrap();
+        let (plain, _) = s.bake(&[]).unwrap();
+        let (lit, _) = s.bake(&[0]).unwrap();
         assert_eq!(plain.len(), lit.len());
         assert_ne!(plain[0].color, lit[0].color);
         assert!(lit[0].color[0] > plain[0].color[0]);

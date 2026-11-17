@@ -45,6 +45,17 @@ explícita y no un accidente.
   (ensucia el editor). Ventana verificada en `3d`/`3.5d`/`4.5d` sin errores;
   148 pruebas Rust + 4 GPU `--ignored` verdes.
 
+- **Multi-selección y redo:** la selección pasa a **grupo** (`Editor::selected`
+  es ahora un conjunto ordenado): Shift+click añade/quita miembros, `G`
+  selecciona todo (no `A`: esa tecla pertenece a la locomoción WASD), y un
+  click sobre un miembro conserva el grupo para **arrastrarlo entero** —
+  mover, rotar y escalar en grupo, con reversión del golpe completo si algún
+  objeto quedaría inválido. El gizmo único se ancla al centroide del grupo
+  (`gizmo_at`) con alcance por el radio mayor. `Editor::redo` (`Y`) rehace de
+  una el mismo arrastre que `undo` deshizo; cualquier edición nueva vacía la
+  pila de redo (sin forks falsos). `SceneDocument::bake` pasa a recibir
+  `&[usize]`. Ventana real sin errores; 155 pruebas Rust (+7).
+
 ### Corregido
 
 - `--edit --scene <ruta>` con ruta inexistente ya no aborta el arranque: el

@@ -61,6 +61,9 @@ struct InputState {
     mouse_down: bool,
     /// Botón derecho: en modo editor, seleccionar y gizmo; no mirar.
     right_down: bool,
+    /// Shift pulsado (winit lo entrega aparte, en `ModifiersChanged`): en el
+    /// editor añade/quita objetos de la selección con el botón derecho.
+    shift_down: bool,
     last_cursor: Option<(f64, f64)>,
     seq: u32,
 }
@@ -153,7 +156,7 @@ impl Engine {
                 None => SceneDocument::starter(),
             };
             let (vertices, indices) = doc
-                .bake(None)
+                .bake(&[])
                 .context("la escena no se pudo hornear en la malla de escena")?;
             renderer.replace_scene_mesh(&gpu.device, &vertices, &indices);
             eprintln!(
@@ -521,7 +524,8 @@ impl Engine {
             return;
         }
         match key {
-            "1" | "2" | "3" | "b" | "n" | "x" | "z" => {
+            // `g` de grupo, no `a`: esa la consume la locomoción WASD.
+            "1" | "2" | "3" | "b" | "n" | "x" | "z" | "y" | "g" => {
                 if let Some(editor) = &mut self.editor {
                     match key {
                         "1" => editor.set_mode(GizmoMode::Move),
@@ -545,6 +549,12 @@ impl Engine {
                         }
                         "z" => {
                             editor.undo();
+                        }
+                        "y" => {
+                            editor.redo();
+                        }
+                        "g" => {
+                            editor.select_all();
                         }
                         _ => {}
                     }
@@ -575,12 +585,11 @@ impl Engine {
         }
     }
 
-    fn editor_right_press(&mut self) {
+    fn editor_right_press(&mut self, additive: bool) {
         let (origin, dir) = self.camera_ray();
         if let Some(editor) = &mut self.editor {
             let hit = editor.pick(origin, dir);
-            editor.select(hit);
-            if hit.is_some() {
+            if editor.press_select(hit, additive) {
                 editor.begin_stroke();
             }
             self.sync_editor_mesh();
@@ -751,6 +760,11 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                if let Some(engine) = &mut self.engine {
+                    engine.input.shift_down = modifiers.state().shift_key();
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(engine) = &mut self.engine {
                     let pressed = state == ElementState::Pressed;
@@ -759,7 +773,8 @@ impl ApplicationHandler for App {
                     } else if button == MouseButton::Right {
                         engine.input.right_down = pressed;
                         if pressed {
-                            engine.editor_right_press();
+                            let additive = engine.input.shift_down;
+                            engine.editor_right_press(additive);
                         } else {
                             engine.editor_right_release();
                         }
