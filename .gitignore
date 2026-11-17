@@ -41,3 +41,6 @@ secrets/
 # Tlaxtrelom artifacts
 *.tlaxtrelompack
 *.tlaxtrelomgeo
+
+# Metadatos de KDE
+.directory
