@@ -8,6 +8,8 @@ Comandos pensados para el editor, el pipeline de assets y CI:
     python -m tlaxtrelom_tools.cli demo [--json]
     python -m tlaxtrelom_tools.cli check <hir.json|-> [--json]
     python -m tlaxtrelom_tools.cli hash <hir.json|->
+    python -m tlaxtrelom_tools.cli scene check <archivo.tlxscene>
+    python -m tlaxtrelom_tools.cli scene demo <salida.tlxscene>
 
 No enlaza el runtime de shipping: solo Python puro y, si está compilado, el
 módulo opcional PyO3.
@@ -153,6 +155,13 @@ def build_parser() -> argparse.ArgumentParser:
     hash_cmd = sub.add_parser("hash", help="calcula el hash de un HIR")
     hash_cmd.add_argument("path", help="archivo JSON o - para stdin")
 
+    scene_cmd = sub.add_parser("scene", help="verifica o emite un .tlxscene")
+    scene_sub = scene_cmd.add_subparsers(dest="scene_action", required=True)
+    scene_check = scene_sub.add_parser("check", help="valida magic, rangos y digest")
+    scene_check.add_argument("path", help="archivo .tlxscene")
+    scene_demo = scene_sub.add_parser("demo", help="escribe la escena de arranque")
+    scene_demo.add_argument("out", help="ruta de salida .tlxscene")
+
     return parser
 
 
@@ -187,6 +196,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             hir = _read_hir(args.path)
             print(hash_hir(hir))
             return 0
+
+        if args.command == "scene":
+            from . import scene as scene_tools
+
+            if args.scene_action == "check":
+                doc = scene_tools.load_file(args.path)
+                print(json.dumps(scene_tools.summary(doc), indent=2, sort_keys=True))
+                return 0
+            if args.scene_action == "demo":
+                doc = scene_tools.starter_scene()
+                doc.save_file(args.out)
+                print(json.dumps(scene_tools.summary(doc), indent=2, sort_keys=True))
+                return 0
     except (IrError, ValueError, OSError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

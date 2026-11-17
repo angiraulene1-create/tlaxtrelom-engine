@@ -31,11 +31,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tlaxtrelom_core::config::HELP;
+use tlaxtrelom_core::editor::{Editor, GizmoMode};
 use tlaxtrelom_core::fulldive::{flags, FullDiveHandle};
 use tlaxtrelom_core::gate::IntentGate;
 use tlaxtrelom_core::geometry::{GeometryBridge, PageRequest, ReadyPage, View};
 use tlaxtrelom_core::metrics::{FrameMetrics, FramePacer, FrameSample};
 use tlaxtrelom_core::renderer::{self, Gpu, Renderer};
+use tlaxtrelom_core::scene::SceneDocument;
 use tlaxtrelom_core::world::World;
 use tlaxtrelom_core::xr::XrSession;
 use tlaxtrelom_core::{selftest, Config, RunMode, VERSION};
@@ -57,6 +59,8 @@ struct InputState {
     action: bool,
     mouse_yaw_delta: f32,
     mouse_down: bool,
+    /// Botón derecho: en modo editor, seleccionar y gizmo; no mirar.
+    right_down: bool,
     last_cursor: Option<(f64, f64)>,
     seq: u32,
 }
@@ -74,6 +78,7 @@ struct Engine {
     pacer: Option<FramePacer>,
     metrics: FrameMetrics,
     input: InputState,
+    editor: Option<Editor>,
     last_frame: Instant,
     sim_accum: Duration,
     elapsed: Duration,
@@ -129,6 +134,39 @@ impl Engine {
         let now = Instant::now();
         let pacer = (cfg.target_fps > 0).then(|| FramePacer::new(cfg.target_fps, now));
 
+        // ── Escena del autor: .tlxscene y/o editor ───────────────────────────
+        // Cargar y hornear antes de entrar al frame loop: un TLXSC roto aborta
+        // el arranque con contexto, no parpadea una escena a medias.
+        let mut renderer = renderer;
+        let editor = if cfg.scene.is_some() || cfg.edit {
+            let doc = match &cfg.scene {
+                Some(path) if path.exists() => SceneDocument::load_file(path)?,
+                Some(path) if cfg.edit => {
+                    eprintln!(
+                        "[tlaxtrelom] {} aún no existe: el editor arranca vacío y guardará ahí con «o»",
+                        path.display()
+                    );
+                    SceneDocument::starter()
+                }
+                // Fuera del editor, un path inexistente sigue siendo error duro.
+                Some(path) => SceneDocument::load_file(path)?,
+                None => SceneDocument::starter(),
+            };
+            let (vertices, indices) = doc
+                .bake(None)
+                .context("la escena no se pudo hornear en la malla de escena")?;
+            renderer.replace_scene_mesh(&gpu.device, &vertices, &indices);
+            eprintln!(
+                "[tlaxtrelom] escena cargada: {} objetos, digest {:016x}{}",
+                doc.objects.len(),
+                doc.digest(),
+                if cfg.edit { " (editable)" } else { "" }
+            );
+            cfg.edit.then(|| Editor::new(doc))
+        } else {
+            None
+        };
+
         Ok(Self {
             cfg,
             window,
@@ -142,6 +180,7 @@ impl Engine {
             pacer,
             metrics: FrameMetrics::new(),
             input: InputState::default(),
+            editor,
             last_frame: now,
             sim_accum: Duration::ZERO,
             elapsed: Duration::ZERO,
@@ -267,7 +306,10 @@ impl Engine {
         let alpha = (self.sim_accum.as_secs_f32() / step.as_secs_f32()).clamp(0.0, 1.0);
         self.world.interpolate(alpha);
 
-        // ── 3. Frame XR/estéreo ──────────────────────────────────────────────
+        // ── 3. Editor: reenviar la malla si algo cambió desde el último tick ──
+        self.sync_editor_mesh();
+
+        // ── 4. Frame XR/estéreo ──────────────────────────────────────────────
         let (width, height) = (self.gpu.config.width, self.gpu.config.height);
         let aspect = width as f32 / height.max(1) as f32;
         let stereo = self
@@ -275,7 +317,7 @@ impl Engine {
             .begin_frame(self.world.head_pose(), aspect, now)
             .context("begin_frame XR falló")?;
 
-        // ── 4. Streaming de geometría (C++), una vez por frame ───────────────
+        // ── 5. Streaming de geometría (C++), una vez por frame ───────────────
         let view = View::from_frame(&stereo, width, height, &self.world.origin);
         self.geometry
             .begin_frame(&view, self.frame_id)
@@ -299,7 +341,7 @@ impl Engine {
                 .context("ack_upload de geometría falló")?;
         }
 
-        // ── 5. Render ────────────────────────────────────────────────────────
+        // ── 6. Render ────────────────────────────────────────────────────────
         let dimension = self.cfg.dimension.animated(self.elapsed.as_secs_f32());
         self.renderer.update(
             &self.gpu.queue,
@@ -311,7 +353,7 @@ impl Engine {
         );
         let surface_recovered = self.render(stereo.stereo)?;
 
-        // ── 6. Telemetría y pacing ───────────────────────────────────────────
+        // ── 7. Telemetría y pacing ───────────────────────────────────────────
         let frame_us = frame_started.elapsed().as_micros().min(u32::MAX as u128) as u32;
         self.metrics.record(FrameSample {
             frame_us,
@@ -445,6 +487,122 @@ impl Engine {
             self.window.set_fullscreen(None);
         }
     }
+
+    // ── Editor de escenas ─────────────────────────────────────────────────────
+    // La lógica vive en `tlaxtrelom_core::editor` (pura, testeable headless);
+    // aquí solo se traducen eventos y se reenvía la malla horneada.
+
+    fn sync_editor_mesh(&mut self) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        if !editor.take_dirty() {
+            return;
+        }
+        match editor.doc().bake(editor.selected()) {
+            Ok((vertices, indices)) => {
+                self.renderer
+                    .replace_scene_mesh(&self.gpu.device, &vertices, &indices);
+            }
+            Err(err) => eprintln!("[tlaxtrelom] aviso: edición no horneable: {err}"),
+        }
+    }
+
+    /// Rayo de selección horizontal desde la cámara (sin pitch: los gizmos
+    /// trabajan en el plano del suelo).
+    fn camera_ray(&self) -> ([f32; 3], [f32; 3]) {
+        let p = self.world.player.position;
+        let (s, c) = self.world.player.yaw.sin_cos();
+        ([p[0], p[1], p[2]], [s, 0.0, c])
+    }
+
+    fn editor_key(&mut self, key: &str) {
+        if self.editor.is_none() {
+            return;
+        }
+        match key {
+            "1" | "2" | "3" | "b" | "n" | "x" | "z" => {
+                if let Some(editor) = &mut self.editor {
+                    match key {
+                        "1" => editor.set_mode(GizmoMode::Move),
+                        "2" => editor.set_mode(GizmoMode::Rotate),
+                        "3" => editor.set_mode(GizmoMode::Scale),
+                        "b" => editor.cycle_brush(),
+                        "n" => {
+                            let p = self.world.player.position;
+                            let (sin_yaw, cos_yaw) = self.world.player.yaw.sin_cos();
+                            // Las primitivas planas se posan en el suelo; los
+                            // sólidos, a la altura del pecho del jugador.
+                            let y = match editor.brush() {
+                                tlaxtrelom_core::scene::PrimitiveKind::Quad
+                                | tlaxtrelom_core::scene::PrimitiveKind::Disc => 0.02,
+                                _ => p[1].max(1.0),
+                            };
+                            editor.add_brush([p[0] + sin_yaw * 3.0, y, p[2] + cos_yaw * 3.0]);
+                        }
+                        "x" => {
+                            editor.delete_selected();
+                        }
+                        "z" => {
+                            editor.undo();
+                        }
+                        _ => {}
+                    }
+                }
+                self.sync_editor_mesh();
+            }
+            "o" => self.editor_save(),
+            _ => {}
+        }
+    }
+
+    fn editor_save(&mut self) {
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        let path = self
+            .cfg
+            .scene
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("escena.tlxscene"));
+        match editor.doc().save_file(&path) {
+            Ok(()) => eprintln!(
+                "[tlaxtrelom] escena guardada en {} (digest {:016x})",
+                path.display(),
+                editor.doc().digest()
+            ),
+            Err(err) => eprintln!("[tlaxtrelom] no se pudo guardar: {err:#}"),
+        }
+    }
+
+    fn editor_right_press(&mut self) {
+        let (origin, dir) = self.camera_ray();
+        if let Some(editor) = &mut self.editor {
+            let hit = editor.pick(origin, dir);
+            editor.select(hit);
+            if hit.is_some() {
+                editor.begin_stroke();
+            }
+            self.sync_editor_mesh();
+        }
+    }
+
+    fn editor_right_release(&mut self) {
+        if let Some(editor) = &mut self.editor {
+            editor.end_stroke();
+        }
+    }
+
+    fn editor_stroke(&mut self, dx: f32, dy: f32) {
+        if self.editor.is_none() {
+            return;
+        }
+        let yaw = self.world.player.yaw;
+        if let Some(editor) = &mut self.editor {
+            editor.stroke(dx, dy, yaw);
+        }
+        self.sync_editor_mesh();
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -462,6 +620,9 @@ impl App {
     }
 
     fn window_title(&self) -> &'static str {
+        if self.cfg.edit {
+            return "Tlaxtrelom Engine — editor de escenas";
+        }
         match self.cfg.mode {
             RunMode::Windowed => "Tlaxtrelom Engine — runtime VR/FullDive",
             RunMode::StereoPreview => "Tlaxtrelom Engine — preview estéreo",
@@ -531,6 +692,14 @@ impl ApplicationHandler for App {
                 if pressed {
                     match &event.logical_key {
                         Key::Named(NamedKey::Escape) => event_loop.exit(),
+                        Key::Named(NamedKey::Tab) => {
+                            if let Some(engine) = &mut self.engine {
+                                if let Some(editor) = &mut engine.editor {
+                                    editor.select_next();
+                                }
+                                engine.sync_editor_mesh();
+                            }
+                        }
                         Key::Character(text) => match text.as_str() {
                             "p" | "P" => {
                                 if let Some(engine) = &mut self.engine {
@@ -548,7 +717,13 @@ impl ApplicationHandler for App {
                                     engine.toggle_fullscreen();
                                 }
                             }
-                            _ => {}
+                            _ => {
+                                // Teclas del editor (1/2/3/n/b/x/z/o); no-op
+                                // fuera de --edit.
+                                if let Some(engine) = &mut self.engine {
+                                    engine.editor_key(&text.to_lowercase());
+                                }
+                            }
                         },
                         _ => {}
                     }
@@ -578,21 +753,37 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(engine) = &mut self.engine {
+                    let pressed = state == ElementState::Pressed;
                     if button == MouseButton::Left {
-                        engine.input.mouse_down = state == ElementState::Pressed;
-                        if !engine.input.mouse_down {
-                            engine.input.last_cursor = None;
+                        engine.input.mouse_down = pressed;
+                    } else if button == MouseButton::Right {
+                        engine.input.right_down = pressed;
+                        if pressed {
+                            engine.editor_right_press();
+                        } else {
+                            engine.editor_right_release();
                         }
+                    }
+                    if !engine.input.mouse_down && !engine.input.right_down {
+                        engine.input.last_cursor = None;
                     }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(engine) = &mut self.engine {
-                    if engine.input.mouse_down {
-                        if let Some((last_x, _)) = engine.input.last_cursor {
+                    if engine.input.mouse_down || engine.input.right_down {
+                        if let Some((last_x, last_y)) = engine.input.last_cursor {
                             let dx = (position.x - last_x) as f32;
-                            // Giro horizontal relativo al arrastrar con el ratón
-                            engine.input.mouse_yaw_delta += dx * 0.003;
+                            if engine.input.mouse_down {
+                                // Giro horizontal relativo al arrastrar con el
+                                // botón izquierdo.
+                                engine.input.mouse_yaw_delta += dx * 0.003;
+                            }
+                            if engine.input.right_down {
+                                // Gizmo del editor: arrastre vertical también.
+                                let dy = (position.y - last_y) as f32;
+                                engine.editor_stroke(dx, dy);
+                            }
                         }
                         engine.input.last_cursor = Some((position.x, position.y));
                     }

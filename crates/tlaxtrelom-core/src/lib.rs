@@ -13,6 +13,7 @@
 pub mod config;
 pub mod coords;
 pub mod dimension;
+pub mod editor;
 pub mod fulldive;
 pub mod gate;
 pub mod geometry;
@@ -21,6 +22,7 @@ pub mod headless;
 pub mod mesh;
 pub mod metrics;
 pub mod renderer;
+pub mod scene;
 pub mod world;
 pub mod xr;
 

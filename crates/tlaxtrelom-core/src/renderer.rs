@@ -1251,6 +1251,35 @@ impl Renderer {
         }
     }
 
+    /// Sustituye la malla de escena estática (la demo procedural o un
+    /// `SceneDocument` horneado por el editor). Los buffers se recrean enteros:
+    /// el coste es de un upload por edición, no por frame, y evita dejar
+    /// vértices viejos visibles bajo el nuevo presupuesto de índices.
+    pub fn replace_scene_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        vertices: &[MeshVertex],
+        indices: &[u16],
+    ) {
+        debug_assert!(
+            vertices.len() <= usize::from(u16::MAX),
+            "horneado sin presupuesto u16: {}",
+            vertices.len()
+        );
+        debug_assert!(indices.iter().all(|&i| (i as usize) < vertices.len()));
+        self.scene_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tlaxtrelom.scene.vertices"),
+            contents: bytemuck::cast_slice(vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.scene_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tlaxtrelom.scene.indices"),
+            contents: bytemuck::cast_slice(indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        self.scene_index_count = indices.len() as u32;
+    }
+
     /// Sube bytes de una página de geometría al ring de staging.
     /// Si los datos corresponden a un paquete de malla virtual (`TLXM`), se
     /// actualiza el buffer GPU de geometría transmitida.

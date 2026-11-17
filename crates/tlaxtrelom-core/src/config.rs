@@ -69,6 +69,11 @@ pub struct Config {
     pub msaa: u32,
     /// Forzar un archivo de replay `.tlxneuro` en lugar del transporte BCI.
     pub replay: Option<PathBuf>,
+    /// Escena `.tlxscene` (TLXSC) cargada en lugar de la demo procedural.
+    /// Solo tiene sentido con ventana: en headless no hay nada que hornear.
+    pub scene: Option<PathBuf>,
+    /// Editor interactivo de escenas sobre la ventana (opt-in).
+    pub edit: bool,
 }
 
 impl Default for Config {
@@ -89,6 +94,8 @@ impl Default for Config {
             dimension: DimensionConfig::default(),
             msaa: 1,
             replay: None,
+            scene: None,
+            edit: false,
         }
     }
 }
@@ -175,6 +182,11 @@ impl Config {
                     cfg.dimension.focal_distance = parse_value(&mut it, "--dimension-focal")?
                 }
                 "--msaa" => cfg.msaa = parse_value(&mut it, "--msaa")?,
+                "--scene" => {
+                    let path: String = parse_value(&mut it, "--scene")?;
+                    cfg.scene = Some(PathBuf::from(path));
+                }
+                "--edit" => cfg.edit = true,
                 "--json" => cfg.json = true,
                 "--secure" => {
                     cfg.fulldive.mock = false;
@@ -251,6 +263,14 @@ impl Config {
         if self.replay.is_some() && self.fulldive.replay.is_none() {
             bail!("replay indicado en Config pero no propagado a FullDive");
         }
+        // Una escena editada necesita una ventana donde dibujarse; en headless
+        // estos flags son un error de uso, no un modo silencioso.
+        if self.mode.is_headless() && (self.scene.is_some() || self.edit) {
+            bail!(
+                "--scene/--edit requieren ventana (--windowed o --stereo); \
+                 en headless se valida el TLXSC con tlaxtrelom-tools scene check"
+            );
+        }
         Ok(())
     }
 
@@ -321,6 +341,10 @@ OPCIONES:
     --dimension-blend <f>   mezcla orto↔persp en 3.5d o morph 3D↔4D en 4.5d [0, 1] (0.5)
     --dimension-focal <f>   distancia focal N-D [0.1, 1000] (6.0)
     --msaa <n>              antialiasing 1, 2 o 4 muestras (1)
+    --scene <archivo>       carga una escena .tlxscene (TLXSC) en la ventana
+    --edit                  editor de escenas (N crear, B pincel, Tab seleccionar,
+                            1/2/3 mover/rotar/escalar, X borrar, Z undo, O guardar,
+                            click-derecho seleccionar y arrastrar gizmo)
     --fulldive              activa el complemento experimental FullDive en segundo plano (opt-in)
     --no-fulldive           fuerza FullDive apagado (modo motor gráfico normal por defecto)
     --secure                exige confianza alta (0.75) para acciones discretas
@@ -476,6 +500,23 @@ mod tests {
             format!("{err:#}").contains("far_m"),
             "el error debería nombrar el parámetro: {err:#}"
         );
+    }
+
+    /// La escena editable solo existe donde hay algo que dibujar: en headless
+    /// estos flags son un error de tecleo, no un no-op silencioso.
+    #[test]
+    fn scene_and_edit_need_a_window() {
+        let ok = Config::parse(args(&["--windowed", "--scene", "m.tlxscene", "--edit"]))
+            .expect("en ventana valen");
+        assert!(ok.edit);
+        assert_eq!(ok.scene.unwrap().to_str().unwrap(), "m.tlxscene");
+
+        let err = Config::parse(args(&["--headless", "--edit"])).unwrap_err();
+        assert!(err.to_string().contains("ventana"), "{err}");
+
+        // `--selftest` es headless con otro nombre.
+        let err = Config::parse(args(&["--selftest", "--scene", "m.tlxscene"])).unwrap_err();
+        assert!(err.to_string().contains("tlaxtrelom-tools"), "{err}");
     }
 
     #[test]

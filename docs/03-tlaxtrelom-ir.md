@@ -313,7 +313,8 @@ sin registro de nodos ni funciones ejecutables.
 **Destino**: `noise.simplex`, los nodos de estado (`state.get`, `state.set`,
 `delay` — citados en el docstring de `graph.py` como "no incluidos en esta
 demo"), el chequeo de recursos/límites de bucles, y un parser del formato de
-guardado del editor (aún no hay canvas que serializar).
+guardado del editor (el editor de escenas `--edit` ya serializa `.tlxscene`,
+pero eso es geometría, no grafo HIR; sigue sin haber canvas de nodos).
 
 ### 6.3 Bloques apilables (estilo Scratch)
 

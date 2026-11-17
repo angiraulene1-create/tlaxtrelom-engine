@@ -23,8 +23,21 @@ explícita y no un accidente.
   nada) y en ventana en los siete modos dimensionales. Los deudos de
   `docs/07` §9 y `docs/05` se reescriben como hecho.
 
+- **Editor de escenas in-app (`--edit`):** el motor deja de ser solo visor.
+  `scene.rs` define el documento `.tlxscene` (TLXSC binario, 52 B/objeto, pie
+  digest FNV-1a, round-trip canónico) y `editor.rs` la lógica pura sin GPU:
+  selección por rayo, gizmos mover/rotar/escalar (arrastre de píxel), pincel
+  de 4 primitivas (cubo/quad/disco/pirámide), undo acotado a 32 pasos y
+  guardado con `o`. HUD por teclas (1/2/3, B, N, X, Tab) y realce de selección
+  horneado en vértices. `python/tlaxtrelom_tools/scene.py` espeja el formato
+  con fixture dorado compartido. Verificado en ventana real (RADV Renoir,
+  ~860 fps, errores=0) y 143 tests Rust + 49 Python verdes.
+
 ### Corregido
 
+- `--edit --scene <ruta>` con ruta inexistente ya no aborta el arranque: el
+  editor crea la escena nueva sobre marcha (guardará en esa ruta con `o`);
+  fuera del editor, cargar un `.tlxscene` que no existe sigue siendo error.
 - El workflow de release pasa `--prerelease` a `gh release create/edit` cuando
   la etiqueta lleva sufijo semver: `gh` **no** detecta el sufijo solo
   (`v0.4.0-alpha.1` se publicó como release estable y hubo que marcarlo a
