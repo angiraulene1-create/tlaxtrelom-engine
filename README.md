@@ -208,9 +208,9 @@ Ver [Tlaxtrelom IR](docs/03-tlaxtrelom-ir.md).
 - Coordenadas de dos capas (`coords.rs`): anclaje global `WorldOrigin` en `f64`
   + offset de render en `f32`, con rebase a 1024 m y `--sector` hasta 1e8 m.
   Sin límite de arena ni colapso de estéreo por alejamiento del origen.
-- Pipeline Python (40 tests), runtime Lua (14 tests), tooling TypeScript
+- Pipeline Python (49 tests), runtime Lua (14 tests), tooling TypeScript
   (24 tests) y los smoke de ABI de geometría C++, spatial C y HarmonyOS verdes.
-  En Rust: 132 `#[test]` en `tlaxtrelom-core` (128 corren con `--all-features`; 4 de
+  En Rust: 147 `#[test]` en `tlaxtrelom-core` (143 corren con `--all-features`; 4 de
   GPU tras `--ignored`) y 18 en `xtask`.
 - FullDive: contrato de decoder, transporte *mock*/replay, gate, watchdog y
   presupuesto RT. Es un **complemento experimental opt-in**: `Config::default()`

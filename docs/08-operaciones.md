@@ -72,7 +72,7 @@ cargo xtask native-test   # smoke test de la ABI C++ (geometría)
 cargo xtask spatial       # smoke test C de la cinemática espacial (Zig no se compila)
 cargo xtask harmonyos     # smoke test del puente HarmonyOS
 cargo xtask shaders       # GLSL→SPIR-V con glslc + spirv-val
-cargo xtask python        # 40 tests Python
+cargo xtask python        # 49 tests Python
 cargo xtask lua           # 14 tests Lua
 cargo xtask node          # 24 tests TypeScript
 cargo xtask dotnet        # tests del SDK C#
