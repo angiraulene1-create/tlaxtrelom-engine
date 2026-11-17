@@ -523,9 +523,20 @@ impl Engine {
         if self.editor.is_none() {
             return;
         }
+        // Captura numérica primero: con una sesión abierta (`t`), los dígitos,
+        // el punto y el signo van al búfer en vez de a las herramientas.
+        if self.numeric_active() {
+            if let Some(editor) = &mut self.editor {
+                for ch in key.chars() {
+                    editor.numeric_input(ch);
+                }
+            }
+            self.refresh_title();
+            return;
+        }
         match key {
             // `g` de grupo, no `a`: esa la consume la locomoción WASD.
-            "1" | "2" | "3" | "b" | "n" | "x" | "z" | "y" | "g" => {
+            "1" | "2" | "3" | "b" | "n" | "x" | "z" | "y" | "g" | "c" | "v" | "t" => {
                 if let Some(editor) = &mut self.editor {
                     match key {
                         "1" => editor.set_mode(GizmoMode::Move),
@@ -556,14 +567,103 @@ impl Engine {
                         "g" => {
                             editor.select_all();
                         }
+                        "c" => {
+                            let n = editor.copy_selection();
+                            eprintln!("[tlaxtrelom] copiados {n} objeto(s) al portapapeles");
+                        }
+                        "v" => {
+                            let n = editor.paste();
+                            eprintln!("[tlaxtrelom] pegados {n} objeto(s)");
+                        }
+                        // `t` abre/avanza la entrada numérica sobre la selección.
+                        "t" => match editor.begin_numeric() {
+                            Some(_) => {}
+                            None => {
+                                eprintln!("[tlaxtrelom] selecciona algo antes de editar valores")
+                            }
+                        },
                         _ => {}
                     }
                 }
                 self.sync_editor_mesh();
+                self.refresh_title();
             }
             "o" => self.editor_save(),
             _ => {}
         }
+    }
+
+    fn numeric_active(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.numeric_field().is_some())
+    }
+
+    /// Enter con sesión numérica abierta: aplica el valor y rehornear.
+    fn editor_numeric_commit(&mut self) -> bool {
+        let applied = self
+            .editor
+            .as_mut()
+            .is_some_and(|editor| editor.numeric_commit());
+        if applied {
+            self.sync_editor_mesh();
+        } else if self.numeric_active() {
+            let rejected = self
+                .editor
+                .as_ref()
+                .and_then(|editor| editor.numeric_buffer())
+                .is_some_and(|buf| !buf.is_empty());
+            if rejected {
+                eprintln!("[tlaxtrelom] valor fuera de rango, se descarta (Esc cancela)");
+            }
+        }
+        self.refresh_title();
+        applied
+    }
+
+    /// Retroceso con sesión numérica abierta: quita el último dígito.
+    fn editor_numeric_backspace(&mut self) {
+        if let Some(editor) = &mut self.editor {
+            if editor.numeric_backspace() {
+                self.refresh_title();
+            }
+        }
+    }
+
+    /// Esc con sesión numérica abierta: cancela sin tocar la escena. Devuelve
+    /// `true` si la cancelación fue consumida por el editor (no hay que salir).
+    fn editor_numeric_cancel(&mut self) -> bool {
+        if !self.numeric_active() {
+            return false;
+        }
+        if let Some(editor) = &mut self.editor {
+            editor.numeric_cancel();
+        }
+        self.refresh_title();
+        true
+    }
+
+    /// Título dinámico: revela el campo y el valor tecleado, ya que el motor no
+    /// tiene HUD de texto. Base estática en modo edición + sufijo de la sesión.
+    fn refresh_title(&self) {
+        if !self.cfg.edit {
+            return;
+        }
+        let base = "Tlaxtrelom Engine — editor de escenas";
+        let title = match &self.editor {
+            Some(editor) => match editor.numeric_field() {
+                Some(field) => {
+                    let buf = editor.numeric_buffer().unwrap_or("");
+                    format!(
+                        "{base} · {label}: {buf}▏  (Enter aplica · Esc cancela)",
+                        label = field.label()
+                    )
+                }
+                None => base.to_string(),
+            },
+            None => base.to_string(),
+        };
+        self.window.set_title(&title);
     }
 
     fn editor_save(&mut self) {
@@ -700,7 +800,25 @@ impl ApplicationHandler for App {
                 let pressed = event.state == ElementState::Pressed;
                 if pressed {
                     match &event.logical_key {
-                        Key::Named(NamedKey::Escape) => event_loop.exit(),
+                        Key::Named(NamedKey::Escape) => {
+                            let cancelled = match &mut self.engine {
+                                Some(engine) => engine.editor_numeric_cancel(),
+                                None => false,
+                            };
+                            if !cancelled {
+                                event_loop.exit();
+                            }
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            if let Some(engine) = &mut self.engine {
+                                engine.editor_numeric_commit();
+                            }
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            if let Some(engine) = &mut self.engine {
+                                engine.editor_numeric_backspace();
+                            }
+                        }
                         Key::Named(NamedKey::Tab) => {
                             if let Some(engine) = &mut self.engine {
                                 if let Some(editor) = &mut engine.editor {

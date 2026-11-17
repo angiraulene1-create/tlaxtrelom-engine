@@ -344,8 +344,10 @@ OPCIONES:
     --scene <archivo>       carga una escena .tlxscene (TLXSC) en la ventana
     --edit                  editor de escenas (N crear, B pincel, Tab seleccionar,
                             1/2/3 mover/rotar/escalar, X borrar, Z undo, Y redo,
-                            G grupo entero, O guardar, click-derecho seleccionar y
-                            arrastrar gizmo, Shift+click añade/quita del grupo)
+                            G grupo entero, C copiar, V pegar, O guardar,
+                            T valor numérico (dígitos + Enter aplica, Esc cancela),
+                            click-derecho seleccionar y arrastrar gizmo,
+                            Shift+click añade/quita del grupo)
     --fulldive              activa el complemento experimental FullDive en segundo plano (opt-in)
     --no-fulldive           fuerza FullDive apagado (modo motor gráfico normal por defecto)
     --secure                exige confianza alta (0.75) para acciones discretas

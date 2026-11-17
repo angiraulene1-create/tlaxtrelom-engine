@@ -108,7 +108,7 @@ cargo run -p tlaxtrelom-core --bin tlaxtrelom -- --stereo
 make -C native/tlaxtrelom-geometry test
 make -C native/tlaxtrelom-spatial test
 make -C native/tlaxtrelom-harmonyos test
-cargo test -p tlaxtrelom-core --all-features   # 155 pruebas, 4 de GPU en --ignored
+cargo test -p tlaxtrelom-core --all-features   # 165 pruebas, 4 de GPU en --ignored
 
 # 5. Herramientas de autoría
 (cd python && python3 -m tlaxtrelom_tools.cli selftest)
@@ -143,7 +143,7 @@ cualquier otro flag es un error duro, nunca un *silent ignore*.
 |---|---|
 | `--windowed` / `--stereo` / `--headless` / `--selftest` | modo de ejecución (ventana, estéreo side-by-side, sin GPU) |
 | `--scene <archivo>` | carga una escena `.tlxscene` en la ventana (formato TLXSC, ver `docs/`) |
-| `--edit` | editor de escenas con gizmos 3D visibles (barras RGB por eje; hub amarillo/cian/blanco según modo): `Tab`/click-derecho seleccionar, **Shift+click** añade/quita del grupo, `G` selecciona todo, arrastrar con click-derecho mueve la selección entera, `1/2/3` mover/rotar/escalar, `B` pincel, `N` crear, `X` borrar, `Z` undo, `Y` redo, `O` guardar; con ruta inexistente arranca escena nueva |
+| `--edit` | editor de escenas con gizmos 3D visibles (barras RGB por eje; hub amarillo/cian/blanco según modo): `Tab`/click-derecho seleccionar, **Shift+click** añade/quita del grupo, `G` selecciona todo, arrastrar con click-derecho mueve la selección entera, `1/2/3` mover/rotar/escalar, `B` pincel, `N` crear, `C` copiar, `V` pegar, `X` borrar, `Z` undo, `Y` redo, `T` entrada numérica (dígitos + `Enter` aplica el valor absoluto a la selección, `Esc` cancela; el campo y el texto se leen en el título de la ventana), `O` guardar; con ruta inexistente arranca escena nueva |
 | `--sim-hz <Hz>` | frecuencia de simulación [30, 480] (120) |
 | `--fps <Hz>` | tasa objetivo de presentación (120) |
 | `--ipd-mm <mm>` | distancia interpupilar (63) |
@@ -210,7 +210,7 @@ Ver [Tlaxtrelom IR](docs/03-tlaxtrelom-ir.md).
   Sin límite de arena ni colapso de estéreo por alejamiento del origen.
 - Pipeline Python (49 tests), runtime Lua (14 tests), tooling TypeScript
   (24 tests) y los smoke de ABI de geometría C++, spatial C y HarmonyOS verdes.
-  En Rust: 159 `#[test]` en `tlaxtrelom-core` (155 corren con `--all-features`; 4 de
+  En Rust: 169 `#[test]` en `tlaxtrelom-core` (165 corren con `--all-features`; 4 de
   GPU tras `--ignored`) y 18 en `xtask`.
 - FullDive: contrato de decoder, transporte *mock*/replay, gate, watchdog y
   presupuesto RT. Es un **complemento experimental opt-in**: `Config::default()`

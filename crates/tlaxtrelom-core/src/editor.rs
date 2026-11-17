@@ -14,7 +14,7 @@
 //! ratón, y [`Editor::redo`] rehace exactamente esa unidad.
 
 use crate::mesh::{push_box, push_tri, MeshVertex};
-use crate::scene::{PrimitiveKind, SceneDocument, SceneObject};
+use crate::scene::{PrimitiveKind, SceneDocument, SceneObject, MAX_SCENE_OBJECTS};
 
 /// Herramienta de manipulación del objeto seleccionado.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +39,46 @@ pub fn brush_color(kind: PrimitiveKind) -> [f32; 3] {
         PrimitiveKind::Quad => [0.10, 0.55, 0.90],
         PrimitiveKind::Disc => [0.95, 0.45, 0.12],
         PrimitiveKind::Pyramid => [0.15, 0.85, 0.40],
+    }
+}
+
+/// Campo de transformación que se está escribiendo a mano. La entrada numérica
+/// es absoluta: el valor tecleado reemplaza al componente, aplicado a **toda**
+/// la selección.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumField {
+    PosX,
+    PosY,
+    PosZ,
+    /// Escala uniforme: escribe los tres ejes a la vez.
+    Scale,
+    RotYaw,
+    RotPitch,
+}
+
+impl NumField {
+    /// Siguiente campo al girar con `t`; la secuencia es cíclica.
+    pub const fn next(self) -> Self {
+        match self {
+            NumField::PosX => NumField::PosY,
+            NumField::PosY => NumField::PosZ,
+            NumField::PosZ => NumField::Scale,
+            NumField::Scale => NumField::RotYaw,
+            NumField::RotYaw => NumField::RotPitch,
+            NumField::RotPitch => NumField::PosX,
+        }
+    }
+
+    /// Etiqueta corta (para el título de la ventana) del valor que se escribe.
+    pub const fn label(self) -> &'static str {
+        match self {
+            NumField::PosX => "pos X",
+            NumField::PosY => "pos Y",
+            NumField::PosZ => "pos Z",
+            NumField::Scale => "escala",
+            NumField::RotYaw => "guiñada",
+            NumField::RotPitch => "cabeceo",
+        }
     }
 }
 
@@ -206,6 +246,10 @@ pub struct Editor {
     /// Foto del documento al empezar el arrastre actual (`Some` entre
     /// `begin_stroke` y `end_stroke`).
     stroke: Option<SceneDocument>,
+    /// Última copia de la selección: `c` la llena, `v` la clona con un sesgo.
+    clipboard: Vec<SceneObject>,
+    /// Sesión de entrada numérica abierta (campo + dígitos tecleados).
+    numeric: Option<(NumField, String)>,
     dirty: bool,
 }
 
@@ -219,6 +263,8 @@ impl Editor {
             undo: std::collections::VecDeque::new(),
             redo: Vec::new(),
             stroke: None,
+            clipboard: Vec::new(),
+            numeric: None,
             dirty: false,
         }
     }
@@ -433,6 +479,144 @@ impl Editor {
 
     pub fn redo_depth(&self) -> usize {
         self.redo.len()
+    }
+
+    // ── Copiar / pegar ────────────────────────────────────────────────────────
+
+    /// Guarda una copia de la selección. Devuelve cuántos objetos entraron al
+    /// portapapeles (0 si no había nada seleccionado).
+    pub fn copy_selection(&mut self) -> usize {
+        self.clipboard = self.selected.iter().map(|&i| self.doc.objects[i]).collect();
+        self.clipboard.len()
+    }
+
+    /// Clona el portapapeles medio metro en +X (para que el pegado se distinga
+    /// del original) y selecciona solo los nuevos. Respeta el tope
+    /// [`MAX_SCENE_OBJECTS`]: si algo no cabe, pega lo que quepa y nada más.
+    pub fn paste(&mut self) -> usize {
+        if self.clipboard.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        let headroom = MAX_SCENE_OBJECTS.saturating_sub(self.doc.objects.len());
+        let mut nuevos = Vec::new();
+        for obj in self.clipboard.iter().take(headroom) {
+            let mut obj = *obj;
+            obj.position[0] += 0.5;
+            nuevos.push(self.doc.objects.len());
+            self.doc.objects.push(obj);
+        }
+        let added = nuevos.len();
+        if added > 0 {
+            self.selected = nuevos;
+            self.dirty = true;
+        } else {
+            // Nada entró: deshace la foto de undo que acabamos de empujar.
+            self.undo.pop_back();
+        }
+        added
+    }
+
+    // ── Entrada numérica de transformaciones ──────────────────────────────────
+
+    /// Estado de la sesión numérica abierta (`t` la avanza, `Enter` la aplica).
+    pub fn numeric_field(&self) -> Option<NumField> {
+        self.numeric.as_ref().map(|(f, _)| *f)
+    }
+
+    /// Texto parcial tecleado hasta ahora.
+    pub fn numeric_buffer(&self) -> Option<&str> {
+        self.numeric.as_ref().map(|(_, b)| b.as_str())
+    }
+
+    /// Abre (o avanza) la sesión numérica sobre la selección. Requiere al menos
+    /// un objeto seleccionado; devuelve el campo activo o `None` si no hay nada
+    /// que editar.
+    pub fn begin_numeric(&mut self) -> Option<NumField> {
+        if self.selected.is_empty() {
+            self.numeric = None;
+            return None;
+        }
+        let next = match self.numeric {
+            None => NumField::PosX,
+            Some((f, _)) => f.next(),
+        };
+        self.numeric = Some((next, String::new()));
+        Some(next)
+    }
+
+    /// Acepta un carácter tecleado durante la sesión: dígitos, un signo inicial
+    /// y un punto decimal. Ignora el resto. Devuelve `true` si modificó el
+    /// búfer, para que el host refresque el título.
+    pub fn numeric_input(&mut self, ch: char) -> bool {
+        let Some((_, buf)) = &mut self.numeric else {
+            return false;
+        };
+        let ok = match ch {
+            '0'..='9' => true,
+            '.' => !buf.contains('.') && !buf.is_empty(),
+            '-' => buf.is_empty(),
+            _ => false,
+        };
+        if ok && buf.len() < 16 {
+            buf.push(ch);
+        }
+        ok
+    }
+
+    /// Borra el último dígito tecleado (Retroceso).
+    pub fn numeric_backspace(&mut self) -> bool {
+        let Some((_, buf)) = &mut self.numeric else {
+            return false;
+        };
+        buf.pop().is_some()
+    }
+
+    /// Cancela la sesión sin tocar el documento.
+    pub fn numeric_cancel(&mut self) {
+        self.numeric = None;
+    }
+
+    /// Aplica el valor tecleado a **toda** la selección. Búfer vacío o inválido
+    /// = sin cambio **y sesión abierta** (el usuario corrige en vez de empezar
+    /// de cero). Un valor válido cierra la sesión; uno fuera de rango revierte
+    /// el campo en todos los miembros: nunca deja la escena a medias.
+    pub fn numeric_commit(&mut self) -> bool {
+        let Some((field, buf)) = self.numeric.as_ref() else {
+            return false;
+        };
+        let field = *field;
+        if buf.is_empty() || self.selected.is_empty() {
+            return false;
+        }
+        let Ok(v) = buf.parse::<f32>() else {
+            return false;
+        };
+        let before = self.doc.clone();
+        for &i in &self.selected {
+            let o = &mut self.doc.objects[i];
+            match field {
+                NumField::PosX => o.position[0] = v,
+                NumField::PosY => o.position[1] = v,
+                NumField::PosZ => o.position[2] = v,
+                NumField::Scale => o.scale = [v; 3],
+                NumField::RotYaw => o.rotation[1] = v,
+                NumField::RotPitch => o.rotation[0] = v,
+            }
+        }
+        if self
+            .selected
+            .iter()
+            .all(|&i| self.doc.objects[i].validate().is_ok())
+        {
+            self.numeric = None;
+            self.push_snapshot(before);
+            self.dirty = true;
+            true
+        } else {
+            self.doc = before;
+            false
+        }
     }
 
     // ── Arrastre (gizmo) ──────────────────────────────────────────────────────
@@ -936,5 +1120,192 @@ mod tests {
         assert_eq!(e.selected(), [3]);
         assert!(e.undo()); // vuelve a 3 objetos
         assert!(e.selected().is_empty(), "la selección huérfana se purga");
+    }
+
+    #[test]
+    fn copy_then_paste_duplicates_the_selection() {
+        let mut e = editor(3);
+        e.toggle_selected(0);
+        e.toggle_selected(2);
+        assert_eq!(e.copy_selection(), 2);
+        assert_eq!(e.paste(), 2);
+        assert_eq!(e.doc().objects.len(), 5, "los pegados se suman al final");
+        assert_eq!(e.selected(), [3, 4], "el pegado selecciona solo los nuevos");
+        // Copia desplazada +0.5 en X respecto a sus originales.
+        assert!((e.doc().objects[3].position[0] - 0.5).abs() < 1e-6);
+        assert!((e.doc().objects[3].position[2] - 5.0).abs() < 1e-6);
+        assert!((e.doc().objects[4].position[0] - 0.5).abs() < 1e-6);
+        assert!((e.doc().objects[4].position[2] - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn one_paste_is_one_undo_entry() {
+        let mut e = editor(2);
+        e.select(Some(0));
+        let before = e.doc().digest();
+        e.copy_selection();
+        assert_eq!(e.paste(), 1);
+        assert_eq!(e.undo_depth(), 1, "el pegado cuenta como una edición");
+        assert_ne!(e.doc().digest(), before);
+        assert!(e.undo());
+        assert_eq!(e.doc().objects.len(), 2, "un undo retira el pegado entero");
+        assert_eq!(e.doc().digest(), before);
+    }
+
+    #[test]
+    fn paste_without_nothing_to_copy_is_a_no_op() {
+        let mut e = editor(2);
+        assert_eq!(
+            e.copy_selection(),
+            0,
+            "nada seleccionado, portapapeles vacío"
+        );
+        assert_eq!(e.paste(), 0);
+        assert_eq!(
+            e.undo_depth(),
+            0,
+            "un pegado vacío no envenena el historial"
+        );
+    }
+
+    #[test]
+    fn numeric_session_needs_a_selection_and_cycles_fields() {
+        let mut e = editor(2);
+        assert_eq!(
+            e.begin_numeric(),
+            None,
+            "sin selección no hay nada que editar"
+        );
+        e.select(Some(0));
+        let seq = [
+            e.begin_numeric(),
+            e.begin_numeric(),
+            e.begin_numeric(),
+            e.begin_numeric(),
+            e.begin_numeric(),
+            e.begin_numeric(),
+            e.begin_numeric(),
+        ];
+        assert_eq!(
+            seq,
+            [
+                Some(NumField::PosX),
+                Some(NumField::PosY),
+                Some(NumField::PosZ),
+                Some(NumField::Scale),
+                Some(NumField::RotYaw),
+                Some(NumField::RotPitch),
+                Some(NumField::PosX), // envuelve
+            ]
+        );
+    }
+
+    #[test]
+    fn numeric_buffer_accepts_only_well_formed_numbers() {
+        let mut e = editor(1);
+        e.select(Some(0));
+        e.begin_numeric(); // PosX
+        e.numeric_input('1');
+        e.numeric_input('2');
+        e.numeric_input('.');
+        e.numeric_input('5');
+        assert_eq!(e.numeric_buffer(), Some("12.5"));
+        assert!(!e.numeric_input('.'), "segundo punto: rechazado");
+        assert!(!e.numeric_input('-'), "signo fuera del inicio: rechazado");
+        assert!(!e.numeric_input('x'), "letra: rechazada");
+        assert_eq!(e.numeric_buffer(), Some("12.5"));
+        e.numeric_backspace();
+        assert_eq!(e.numeric_buffer(), Some("12."));
+    }
+
+    #[test]
+    fn leading_minus_is_accepted_for_negative_positions() {
+        let mut e = editor(1);
+        e.toggle_selected(0);
+        e.begin_numeric(); // PosX
+        e.numeric_input('-');
+        e.numeric_input('3');
+        assert_eq!(e.numeric_buffer(), Some("-3"));
+        assert!(e.numeric_commit());
+        assert_eq!(e.numeric_field(), None, "aplicado cierra la sesión");
+        assert!((e.doc().objects[0].position[0] + 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn numeric_commit_is_absolute_and_applies_to_the_whole_group() {
+        let mut e = editor(2);
+        e.toggle_selected(0);
+        e.toggle_selected(1);
+        e.begin_numeric(); // PosX, primer campo
+        for ch in "12.5".chars() {
+            e.numeric_input(ch);
+        }
+        assert!(e.numeric_commit());
+        for o in &e.doc().objects {
+            assert!(
+                (o.position[0] - 12.5).abs() < 1e-6,
+                "posición absoluta, no delta: ambas caen en X=12.5"
+            );
+        }
+        assert_eq!(
+            e.doc().objects[0].position[2],
+            5.0,
+            "Y/Z y los demás campos intactos"
+        );
+    }
+
+    #[test]
+    fn numeric_scale_writes_the_three_axes_and_rotation_the_selected_axis() {
+        let mut e = editor(1);
+        e.select(Some(0));
+        // avanza PosX → PosY → PosZ → Scale
+        e.begin_numeric();
+        e.begin_numeric();
+        e.begin_numeric();
+        assert_eq!(e.begin_numeric(), Some(NumField::Scale));
+        e.numeric_input('2');
+        assert!(e.numeric_commit());
+        assert_eq!(e.doc().objects[0].scale, [2.0, 2.0, 2.0], "escala uniforme");
+        // El commit cerró la sesión: el siguiente `t` vuelve a PosX, así que se
+        // avanza PosX → PosY → PosZ → Scale → RotYaw para escribir la guiñada.
+        assert_eq!(e.begin_numeric(), Some(NumField::PosX));
+        e.begin_numeric();
+        e.begin_numeric();
+        e.begin_numeric();
+        assert_eq!(e.begin_numeric(), Some(NumField::RotYaw));
+        e.numeric_input('1');
+        assert!(e.numeric_commit());
+        assert_eq!(
+            e.doc().objects[0].rotation,
+            [0.0, 1.0, 0.0],
+            "guiñada en eje Y, cabeceo/roll intactos"
+        );
+    }
+
+    #[test]
+    fn numeric_commit_rejects_out_of_range_and_reverts() {
+        let mut e = editor(2);
+        e.toggle_selected(0);
+        e.toggle_selected(1);
+        e.begin_numeric(); // PosX
+        for ch in "200000".chars() {
+            e.numeric_input(ch);
+        }
+        let before = e.doc().digest();
+        assert!(!e.numeric_commit(), "fuera de ±100 km se rechaza");
+        assert_eq!(e.doc().digest(), before, "nada se aplica a medias");
+        assert_eq!(e.undo_depth(), 0, "un rechazo no ensucia el historial");
+    }
+
+    #[test]
+    fn empty_numeric_buffer_does_not_commit_and_keeps_the_session() {
+        let mut e = editor(1);
+        e.select(Some(0));
+        e.begin_numeric();
+        assert!(!e.numeric_commit(), "búfer vacío: sin cambio");
+        assert!(
+            e.numeric_field().is_some(),
+            "sin valor no se cierra: el usuario puede seguir tecleando"
+        );
     }
 }

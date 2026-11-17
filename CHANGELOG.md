@@ -56,6 +56,19 @@ explícita y no un accidente.
   pila de redo (sin forks falsos). `SceneDocument::bake` pasa a recibir
   `&[usize]`. Ventana real sin errores; 155 pruebas Rust (+7).
 
+- **Copiar/pegar y entrada numérica de transformaciones:** `C` guarda la
+  selección en un portapapeles del editor y `V` la clona media metro en +X,
+  seleccionando solo los nuevos y respetando el tope `MAX_SCENE_OBJECTS`
+  (pega lo que cabe, un pegado = una entrada de undo). `T` abre una sesión de
+  **valor absoluto** que recorre los campos pos X/Y/Z, escala, guiñada y
+  cabeceo: dígitos, un `.` y un `-` inicial alimentan el búfer (`Retroceso`
+  borra, `Esc` cancela), y `Enter` aplica el número a **toda** la selección.
+  Como el motor aún no tiene HUD de texto, el campo activo y lo tecleado se
+  leen en el **título de la ventana**. Un valor fuera de rango revierte el
+  campo en todos los miembros y deja la sesión abierta para corregirlo: el
+  editor nunca deja la escena a medias. Lógica pura en `editor.rs` (diez
+  pruebas más); 165 pruebas Rust (+10).
+
 ### Corregido
 
 - `--edit --scene <ruta>` con ruta inexistente ya no aborta el arranque: el
