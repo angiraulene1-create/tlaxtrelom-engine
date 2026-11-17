@@ -15,6 +15,10 @@
 
 use crate::mesh::{push_box, push_tri, MeshVertex};
 use crate::scene::{PrimitiveKind, SceneDocument, SceneObject, MAX_SCENE_OBJECTS};
+use std::path::{Path, PathBuf};
+
+/// Nombre con el que el editor guarda si se lanzó sin `--scene`.
+pub const DEFAULT_SCENE_NAME: &str = "escena.tlxscene";
 
 /// Herramienta de manipulación del objeto seleccionado.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,6 +254,11 @@ pub struct Editor {
     clipboard: Vec<SceneObject>,
     /// Sesión de entrada numérica abierta (campo + dígitos tecleados).
     numeric: Option<(NumField, String)>,
+    /// Ruta destino de `o`: la fija el host desde `--scene` o la cambia «guardar
+    /// como» (`m`). `None` = nunca se ha guardado ni se indicó destino.
+    save_path: Option<PathBuf>,
+    /// Sesión de escritura de ruta abierta (buffer con el nombre tecleado).
+    path_edit: Option<String>,
     dirty: bool,
 }
 
@@ -265,6 +274,8 @@ impl Editor {
             stroke: None,
             clipboard: Vec::new(),
             numeric: None,
+            save_path: None,
+            path_edit: None,
             dirty: false,
         }
     }
@@ -617,6 +628,84 @@ impl Editor {
             self.doc = before;
             false
         }
+    }
+
+    // ── Ruta de guardado y «guardar como» ─────────────────────────────────────
+
+    /// Fija el destino de `o`. El host lo inicializa con `--scene` (o el nombre
+    /// por defecto) al arrancar.
+    pub fn set_save_path(&mut self, path: PathBuf) {
+        self.save_path = Some(path);
+    }
+
+    /// Ruta a la que `o` guarda ahora mismo. `None` si nunca se indicó destino.
+    pub fn save_path(&self) -> Option<&Path> {
+        self.save_path.as_deref()
+    }
+
+    /// Nombre efectivo de guardado: la ruta fijada o el defecto. El host lo usa
+    /// para el `save` real (el editor no toca el disco).
+    pub fn effective_save_path(&self) -> PathBuf {
+        self.save_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SCENE_NAME))
+    }
+
+    /// Abre la escritura de ruta (`m`), prefilled con el destino actual para que
+    /// «guardar como» sea una edición del nombre vigente. Cancela cualquier
+    /// sesión numérica abierta: los dos modales no conviven.
+    pub fn begin_path_edit(&mut self) {
+        self.numeric = None;
+        self.path_edit = Some(self.effective_save_path().display().to_string());
+    }
+
+    pub fn path_active(&self) -> bool {
+        self.path_edit.is_some()
+    }
+
+    /// Texto de ruta tecleado hasta ahora.
+    pub fn path_buffer(&self) -> Option<&str> {
+        self.path_edit.as_deref()
+    }
+
+    /// Añade un carácter imprimible a la ruta (incluye espacio, `/` y `.`).
+    /// Rechaza controles y recorta absurdamente largos. Devuelve si aceptó.
+    pub fn path_input(&mut self, ch: char) -> bool {
+        let Some(buf) = &mut self.path_edit else {
+            return false;
+        };
+        if ch.is_control() || buf.len() >= 512 {
+            return false;
+        }
+        buf.push(ch);
+        true
+    }
+
+    /// Quita el último carácter de la ruta (Retroceso).
+    pub fn path_backspace(&mut self) -> bool {
+        let Some(buf) = &mut self.path_edit else {
+            return false;
+        };
+        buf.pop().is_some()
+    }
+
+    /// Cancela la escritura de ruta sin tocar el destino.
+    pub fn path_cancel(&mut self) {
+        self.path_edit = None;
+    }
+
+    /// Fija la ruta al texto tecleado (recortado de espacios) y cierra la
+    /// sesión. Vacío = sin cambio y sesión abierta, para que el usuario corrija.
+    /// Devuelve la nueva ruta destino.
+    pub fn path_commit(&mut self) -> Option<PathBuf> {
+        let trimmed = self.path_edit.as_deref().map(str::trim).unwrap_or("");
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        self.save_path = Some(path.clone());
+        self.path_edit = None;
+        Some(path)
     }
 
     // ── Arrastre (gizmo) ──────────────────────────────────────────────────────
@@ -1307,5 +1396,92 @@ mod tests {
             e.numeric_field().is_some(),
             "sin valor no se cierra: el usuario puede seguir tecleando"
         );
+    }
+
+    #[test]
+    fn save_path_defaults_then_follows_set_and_save_as() {
+        let mut e = editor(1);
+        // Sin destino: el efectivo es el nombre por defecto.
+        assert_eq!(e.save_path(), None);
+        assert_eq!(e.effective_save_path(), PathBuf::from(DEFAULT_SCENE_NAME));
+        // El host fija el destino desde --scene.
+        e.set_save_path(PathBuf::from("mi-escena.tlxscene"));
+        assert_eq!(e.save_path(), Some(Path::new("mi-escena.tlxscene")));
+        assert_eq!(e.effective_save_path(), PathBuf::from("mi-escena.tlxscene"));
+        // «guardar como» prefills con el destino vigente.
+        e.begin_path_edit();
+        assert_eq!(e.path_buffer(), Some("mi-escena.tlxscene"));
+        // Se edita el nombre y se aplica: la ruta destino cambia y cierra.
+        e.path_commit(); // sin tocar: reafirma el mismo nombre
+        assert!(!e.path_active());
+        assert_eq!(e.save_path(), Some(Path::new("mi-escena.tlxscene")));
+    }
+
+    #[test]
+    fn path_edit_accepts_printable_chars_and_rejects_controls() {
+        let mut e = editor(1);
+        e.begin_path_edit();
+        // vaciar el prefill con retrocesos y escribir una ruta nueva
+        while e.path_backspace() {}
+        assert_eq!(e.path_buffer(), Some(""));
+        for ch in "sub/dir mi nivel.tlxscene".chars() {
+            assert!(e.path_input(ch), "imprimibles (espacio, /, .) entran");
+        }
+        assert!(!e.path_input('\n'), "controles rechazados");
+        assert_eq!(e.path_buffer(), Some("sub/dir mi nivel.tlxscene"));
+        e.path_backspace();
+        assert_eq!(e.path_buffer(), Some("sub/dir mi nivel.tlxscen"));
+    }
+
+    #[test]
+    fn path_commit_trims_applies_and_rejects_empty() {
+        let mut e = editor(1);
+        e.set_save_path(PathBuf::from("orig.tlxscene"));
+        e.begin_path_edit();
+        while e.path_backspace() {}
+        for ch in "  destino.tlxscene  ".chars() {
+            e.path_input(ch);
+        }
+        // Espacios de sobra recortados; la sesión se cierra y el destino cambia.
+        assert_eq!(e.path_commit(), Some(PathBuf::from("destino.tlxscene")));
+        assert!(!e.path_active());
+        assert_eq!(e.save_path(), Some(Path::new("destino.tlxscene")));
+        // Vacío: sin cambio y sesión abierta para corregir.
+        e.begin_path_edit();
+        while e.path_backspace() {}
+        for ch in "   ".chars() {
+            e.path_input(ch);
+        }
+        assert_eq!(e.path_commit(), None, "todo espacios = sin ruta");
+        assert!(e.path_active(), "la sesión sigue abierta");
+        assert_eq!(
+            e.save_path(),
+            Some(Path::new("destino.tlxscene")),
+            "destino intacto"
+        );
+    }
+
+    #[test]
+    fn path_edit_cancels_without_touching_the_save_path() {
+        let mut e = editor(1);
+        e.set_save_path(PathBuf::from("guardado.tlxscene"));
+        e.begin_path_edit();
+        for ch in "basura".chars() {
+            e.path_input(ch);
+        }
+        e.path_cancel();
+        assert!(!e.path_active());
+        assert_eq!(e.save_path(), Some(Path::new("guardado.tlxscene")));
+    }
+
+    #[test]
+    fn opening_path_edit_closes_any_numeric_session() {
+        let mut e = editor(1);
+        e.select(Some(0));
+        e.begin_numeric();
+        assert!(e.numeric_field().is_some());
+        e.begin_path_edit();
+        assert!(e.numeric_field().is_none(), "los dos modales no conviven");
+        assert!(e.path_active());
     }
 }

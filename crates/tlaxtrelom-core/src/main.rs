@@ -165,7 +165,15 @@ impl Engine {
                 doc.digest(),
                 if cfg.edit { " (editable)" } else { "" }
             );
-            cfg.edit.then(|| Editor::new(doc))
+            let mut editor = cfg.edit.then(|| Editor::new(doc));
+            if let Some(editor) = &mut editor {
+                // `--scene` fija el destino inicial de `o`; sin él queda `None`
+                // y «guardar como» (`m`) permite elegir nombre.
+                if let Some(path) = cfg.scene.clone() {
+                    editor.set_save_path(path);
+                }
+            }
+            editor
         } else {
             None
         };
@@ -523,8 +531,19 @@ impl Engine {
         if self.editor.is_none() {
             return;
         }
-        // Captura numérica primero: con una sesión abierta (`t`), los dígitos,
-        // el punto y el signo van al búfer en vez de a las herramientas.
+        // Captura de ruta primero: con la sesión de «guardar como» (`m`)
+        // abierta, todo carácter imprimible va al nombre del archivo.
+        if self.path_active() {
+            if let Some(editor) = &mut self.editor {
+                for ch in key.chars() {
+                    editor.path_input(ch);
+                }
+            }
+            self.refresh_title();
+            return;
+        }
+        // Captura numérica: con una sesión abierta (`t`), los dígitos, el punto
+        // y el signo van al búfer en vez de a las herramientas.
         if self.numeric_active() {
             if let Some(editor) = &mut self.editor {
                 for ch in key.chars() {
@@ -536,7 +555,7 @@ impl Engine {
         }
         match key {
             // `g` de grupo, no `a`: esa la consume la locomoción WASD.
-            "1" | "2" | "3" | "b" | "n" | "x" | "z" | "y" | "g" | "c" | "v" | "t" => {
+            "1" | "2" | "3" | "b" | "n" | "x" | "z" | "y" | "g" | "c" | "v" | "t" | "m" => {
                 if let Some(editor) = &mut self.editor {
                     match key {
                         "1" => editor.set_mode(GizmoMode::Move),
@@ -582,6 +601,8 @@ impl Engine {
                                 eprintln!("[tlaxtrelom] selecciona algo antes de editar valores")
                             }
                         },
+                        // `m` abre «guardar como»: se escribe la ruta y Enter salva.
+                        "m" => editor.begin_path_edit(),
                         _ => {}
                     }
                 }
@@ -597,6 +618,76 @@ impl Engine {
         self.editor
             .as_ref()
             .is_some_and(|editor| editor.numeric_field().is_some())
+    }
+
+    fn path_active(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.path_active())
+    }
+
+    /// Algún modal de texto abierto (numérico `t` o de ruta `m`): silencia la
+    /// locomoción para que las tecleadas vayan al búfer.
+    fn editor_modal_active(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.numeric_field().is_some() || editor.path_active())
+    }
+
+    /// Enter en cualquier modal: la ruta se aplica y salva (`m`); el número se
+    /// aplica a la selección (`t`).
+    fn editor_modal_enter(&mut self) {
+        if self.path_active() {
+            self.editor_path_commit_and_save();
+        } else {
+            self.editor_numeric_commit();
+        }
+    }
+
+    /// Retroceso en cualquier modal.
+    fn editor_modal_backspace(&mut self) {
+        if self.path_active() {
+            if let Some(editor) = &mut self.editor {
+                if editor.path_backspace() {
+                    self.refresh_title();
+                }
+            }
+        } else {
+            self.editor_numeric_backspace();
+        }
+    }
+
+    /// Esc cancela el modal abierto sin salir; devuelve `true` si lo consumió.
+    fn editor_modal_cancel(&mut self) -> bool {
+        if !self.editor_modal_active() {
+            return false;
+        }
+        if let Some(editor) = &mut self.editor {
+            if editor.path_active() {
+                editor.path_cancel();
+            } else {
+                editor.numeric_cancel();
+            }
+        }
+        self.refresh_title();
+        true
+    }
+
+    /// Aplica la ruta tecleada como nuevo destino de `o` y salva ahí en el acto.
+    fn editor_path_commit_and_save(&mut self) {
+        let path = match &mut self.editor {
+            Some(editor) => match editor.path_commit() {
+                Some(path) => path,
+                None => {
+                    eprintln!("[tlaxtrelom] ruta vacía: escribe un nombre o Esc cancela");
+                    self.refresh_title();
+                    return;
+                }
+            },
+            None => return,
+        };
+        self.save_doc_to(&path);
+        self.refresh_title();
     }
 
     /// Enter con sesión numérica abierta: aplica el valor y rehornear.
@@ -632,18 +723,7 @@ impl Engine {
 
     /// Esc con sesión numérica abierta: cancela sin tocar la escena. Devuelve
     /// `true` si la cancelación fue consumida por el editor (no hay que salir).
-    fn editor_numeric_cancel(&mut self) -> bool {
-        if !self.numeric_active() {
-            return false;
-        }
-        if let Some(editor) = &mut self.editor {
-            editor.numeric_cancel();
-        }
-        self.refresh_title();
-        true
-    }
-
-    /// Título dinámico: revela el campo y el valor tecleado, ya que el motor no
+    /// Título dinámico: revela el modal abierto y su búfer, ya que el motor no
     /// tiene HUD de texto. Base estática en modo edición + sufijo de la sesión.
     fn refresh_title(&self) {
         if !self.cfg.edit {
@@ -659,23 +739,25 @@ impl Engine {
                         label = field.label()
                     )
                 }
-                None => base.to_string(),
+                None => match editor.path_buffer() {
+                    Some(buf) => {
+                        format!("{base} · guardar como: {buf}▏  (Enter salva · Esc cancela)")
+                    }
+                    None => base.to_string(),
+                },
             },
             None => base.to_string(),
         };
         self.window.set_title(&title);
     }
 
-    fn editor_save(&mut self) {
+    /// Escribe el documento en `path` e informa. Usado por `o` y por «guardar
+    /// como» (`m`).
+    fn save_doc_to(&self, path: &std::path::Path) {
         let Some(editor) = &self.editor else {
             return;
         };
-        let path = self
-            .cfg
-            .scene
-            .clone()
-            .unwrap_or_else(|| std::path::PathBuf::from("escena.tlxscene"));
-        match editor.doc().save_file(&path) {
+        match editor.doc().save_file(path) {
             Ok(()) => eprintln!(
                 "[tlaxtrelom] escena guardada en {} (digest {:016x})",
                 path.display(),
@@ -683,6 +765,14 @@ impl Engine {
             ),
             Err(err) => eprintln!("[tlaxtrelom] no se pudo guardar: {err:#}"),
         }
+    }
+
+    fn editor_save(&mut self) {
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        let path = editor.effective_save_path();
+        self.save_doc_to(&path);
     }
 
     fn editor_right_press(&mut self, additive: bool) {
@@ -802,7 +892,7 @@ impl ApplicationHandler for App {
                     match &event.logical_key {
                         Key::Named(NamedKey::Escape) => {
                             let cancelled = match &mut self.engine {
-                                Some(engine) => engine.editor_numeric_cancel(),
+                                Some(engine) => engine.editor_modal_cancel(),
                                 None => false,
                             };
                             if !cancelled {
@@ -811,12 +901,12 @@ impl ApplicationHandler for App {
                         }
                         Key::Named(NamedKey::Enter) => {
                             if let Some(engine) = &mut self.engine {
-                                engine.editor_numeric_commit();
+                                engine.editor_modal_enter();
                             }
                         }
                         Key::Named(NamedKey::Backspace) => {
                             if let Some(engine) = &mut self.engine {
-                                engine.editor_numeric_backspace();
+                                engine.editor_modal_backspace();
                             }
                         }
                         Key::Named(NamedKey::Tab) => {
@@ -856,25 +946,30 @@ impl ApplicationHandler for App {
                     }
                 }
 
-                // Control interactivo de navegación WASD / Flechas / Espacio / Shift
+                // Control interactivo de navegación WASD / Flechas / Espacio /
+                // Shift. Se silencia con un modal del editor abierto (entrada
+                // numérica `t` o de ruta `m`): las letras van al búfer, no a la
+                // locomoción.
                 if let Some(engine) = &mut self.engine {
-                    match &event.logical_key {
-                        Key::Character(text) => match text.to_lowercase().as_str() {
-                            "w" => engine.input.forward = pressed,
-                            "s" => engine.input.backward = pressed,
-                            "a" => engine.input.left = pressed,
-                            "d" => engine.input.right = pressed,
-                            "q" => engine.input.turn_left = pressed,
-                            "e" => engine.input.turn_right = pressed,
+                    if !engine.editor_modal_active() {
+                        match &event.logical_key {
+                            Key::Character(text) => match text.to_lowercase().as_str() {
+                                "w" => engine.input.forward = pressed,
+                                "s" => engine.input.backward = pressed,
+                                "a" => engine.input.left = pressed,
+                                "d" => engine.input.right = pressed,
+                                "q" => engine.input.turn_left = pressed,
+                                "e" => engine.input.turn_right = pressed,
+                                _ => {}
+                            },
+                            Key::Named(NamedKey::ArrowUp) => engine.input.forward = pressed,
+                            Key::Named(NamedKey::ArrowDown) => engine.input.backward = pressed,
+                            Key::Named(NamedKey::ArrowLeft) => engine.input.turn_left = pressed,
+                            Key::Named(NamedKey::ArrowRight) => engine.input.turn_right = pressed,
+                            Key::Named(NamedKey::Shift) => engine.input.sprint = pressed,
+                            Key::Named(NamedKey::Space) => engine.input.action = pressed,
                             _ => {}
-                        },
-                        Key::Named(NamedKey::ArrowUp) => engine.input.forward = pressed,
-                        Key::Named(NamedKey::ArrowDown) => engine.input.backward = pressed,
-                        Key::Named(NamedKey::ArrowLeft) => engine.input.turn_left = pressed,
-                        Key::Named(NamedKey::ArrowRight) => engine.input.turn_right = pressed,
-                        Key::Named(NamedKey::Shift) => engine.input.sprint = pressed,
-                        Key::Named(NamedKey::Space) => engine.input.action = pressed,
-                        _ => {}
+                        }
                     }
                 }
             }

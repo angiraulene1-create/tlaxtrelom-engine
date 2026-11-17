@@ -69,6 +69,21 @@ explícita y no un accidente.
   editor nunca deja la escena a medias. Lógica pura en `editor.rs` (diez
   pruebas más); 165 pruebas Rust (+10).
 
+- **Guardar a una ruta elegible (`M` = guardar como):** el editor deja de estar
+  atado a la ruta fija de `--scene`. `Editor` ahora **posee** su destino de
+  guardado (`save_path`), el host lo inicializa con `--scene` (o `escena.tlxscene`
+  si no la hay) y `O` salva ahí. `M` abre una sesión de escritura de ruta
+  prefilled con el destino vigente: cualquier carácter imprimible (incluidos
+  espacio, `/` y `.`) va al nombre, `Retroceso` edita, `Esc` cancela y `Enter`
+  **aplica la ruta y salva el `.tlxscene` en el acto**. Como con los numerales,
+  la ruta que se escribe se ve en el **título de la ventana** (no hay HUD de
+  texto). Un valor vacío no cambia el destino y deja la sesión abierta. Para que
+  teclear letras no mueva al jugador, la **locomoción WASD/flechas se silencia
+  mientras haya un modal abierto** (`t` numérico o `m` de ruta). Lógica pura en
+  `editor.rs` (cinco pruebas más); verificado escribiendo de verdad un `.tlxscene`
+  con espacios en la ruta desde los handlers de producción del binario; 170
+  pruebas Rust (+5).
+
 ### Corregido
 
 - `--edit --scene <ruta>` con ruta inexistente ya no aborta el arranque: el

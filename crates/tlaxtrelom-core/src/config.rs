@@ -345,6 +345,7 @@ OPCIONES:
     --edit                  editor de escenas (N crear, B pincel, Tab seleccionar,
                             1/2/3 mover/rotar/escalar, X borrar, Z undo, Y redo,
                             G grupo entero, C copiar, V pegar, O guardar,
+                            M guardar como (escribe la ruta + Enter salva),
                             T valor numérico (dígitos + Enter aplica, Esc cancela),
                             click-derecho seleccionar y arrastrar gizmo,
                             Shift+click añade/quita del grupo)

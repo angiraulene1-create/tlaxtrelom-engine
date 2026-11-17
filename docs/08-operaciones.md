@@ -81,7 +81,7 @@ cargo xtask docs          # enlaces locales de la documentación
 ```
 
 Referencias verificadas: `cargo test -p tlaxtrelom-core --all-features` deja
-165 pruebas pasando y 4 ignoradas (GPU); sin features, 164. En `xtask`, otras
+170 pruebas pasando y 4 ignoradas (GPU); sin features, 169. En `xtask`, otras
 18 sobre el empaquetado.
 
 La matriz de CI (`cargo xtask ci`) ejecuta, en este orden:
