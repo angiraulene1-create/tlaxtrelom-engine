@@ -33,6 +33,18 @@ explícita y no un accidente.
   con fixture dorado compartido. Verificado en ventana real (RADV Renoir,
   ~860 fps, errores=0) y 143 tests Rust + 49 Python verdes.
 
+- **Gizmos visibles en 3D:** la selección ya no se manipula a ciegas. El
+  horneado de vista previa (`Editor::bake_preview`) añade al gizmo de la
+  selección: barras simétricas por eje (X rojo / Y verde / Z azul, HDR >1.0),
+  cubo central cuyo color denuncia el modo (amarillo mover, cian rotar, blanco
+  escalar) y puntas por modo — conos (mover), anillo horizontal de cubos
+  (rotar) y tapas cúbicas (escalar). Se hornea en la malla de escena, como el
+  realce: sin pase ni pipeline nuevos, visible en los siete modos
+  dimensionales por construcción. Si el presupuesto `u16` no admite el gizmo,
+  se hornea la escena sola. Cambiar de herramienta (`1/2/3`) re-hornea ahora
+  (ensucia el editor). Ventana verificada en `3d`/`3.5d`/`4.5d` sin errores;
+  148 pruebas Rust + 4 GPU `--ignored` verdes.
+
 ### Corregido
 
 - `--edit --scene <ruta>` con ruta inexistente ya no aborta el arranque: el

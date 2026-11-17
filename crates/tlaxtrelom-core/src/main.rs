@@ -499,7 +499,7 @@ impl Engine {
         if !editor.take_dirty() {
             return;
         }
-        match editor.doc().bake(editor.selected()) {
+        match editor.bake_preview() {
             Ok((vertices, indices)) => {
                 self.renderer
                     .replace_scene_mesh(&self.gpu.device, &vertices, &indices);

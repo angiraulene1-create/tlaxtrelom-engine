@@ -12,6 +12,7 @@
 //! completo (begin→stroke*→end) es **una** entrada de undo, no una por cada
 //! evento de ratón.
 
+use crate::mesh::{push_box, push_tri, MeshVertex};
 use crate::scene::{PrimitiveKind, SceneDocument, SceneObject};
 
 /// Herramienta de manipulación del objeto seleccionado.
@@ -38,6 +39,149 @@ pub fn brush_color(kind: PrimitiveKind) -> [f32; 3] {
         PrimitiveKind::Disc => [0.95, 0.45, 0.12],
         PrimitiveKind::Pyramid => [0.15, 0.85, 0.40],
     }
+}
+
+// ── Gizmo visible ───────────────────────────────────────────────────────────
+//
+// El gizmo se **hornea en la malla de escena** (misma vía que el realce de
+// selección): sin un pase ni pipeline nuevos, se ve en los siete modos
+// dimensionales por construcción. A cambio, respeta la profundidad: si un
+// objeto esconde el gizmo, el objeto manda, como en cualquier motor sin
+// `depth_test off`.
+//
+// Colores sobre 1.0 a propósito: el pipeline es HDR y el gizmo debe leerse
+// más brillante que la geometría editada.
+
+/// Colores canónicos de los ejes X/Y/Z, potenciados para HDR.
+fn axis_color(axis: usize) -> [f32; 3] {
+    match axis {
+        0 => [2.0, 0.35, 0.35],
+        1 => [0.35, 2.0, 0.35],
+        _ => [0.35, 0.35, 2.0],
+    }
+}
+
+/// Color del cubo central: pista del modo activo.
+pub fn gizmo_hub_color(mode: GizmoMode) -> [f32; 3] {
+    match mode {
+        GizmoMode::Move => [2.0, 1.7, 0.3],
+        GizmoMode::Rotate => [0.4, 1.8, 2.0],
+        GizmoMode::Scale => [1.9, 1.9, 1.9],
+    }
+}
+
+/// Pirámide de `base` por lado con centro en la base y ápice en `base + dir*h`.
+fn push_cone(
+    vertices: &mut Vec<MeshVertex>,
+    indices: &mut Vec<u16>,
+    base: [f32; 3],
+    dir: [f32; 3],
+    size: f32,
+    height: f32,
+    color: [f32; 3],
+) {
+    // Perpendiculares al eje: mismo orden relativo que la pirámide de la demo.
+    let (u, w) = match dir {
+        d if d[0] != 0.0 => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        d if d[1] != 0.0 => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        _ => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    };
+    let h = size * 0.5;
+    let corners: [[f32; 3]; 4] =
+        [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]].map(|[su, sw]| {
+            [
+                base[0] + (u[0] * su + w[0] * sw) * h,
+                base[1] + (u[1] * su + w[1] * sw) * h,
+                base[2] + (u[2] * su + w[2] * sw) * h,
+            ]
+        });
+    let tip = [
+        base[0] + dir[0] * height,
+        base[1] + dir[1] * height,
+        base[2] + dir[2] * height,
+    ];
+    for k in 0..4 {
+        push_tri(
+            vertices,
+            indices,
+            tip,
+            corners[(k + 1) % 4],
+            corners[k],
+            color,
+        );
+    }
+}
+
+/// Geometría del gizmo del objeto `o` en espacio de mundo, con índices desde
+/// cero. Barras simétricas por eje (visibles desde cualquier ángulo, sin quads
+/// a filo), cubo central según modo, y puntas: conos (mover), anillo de
+/// cubos en XZ (rotar) o cubos en los extremos (escalar).
+pub fn gizmo_geometry(o: &SceneObject, mode: GizmoMode) -> (Vec<MeshVertex>, Vec<u16>) {
+    let (_, radius) = o.bound();
+    let len = (radius * 1.8).clamp(0.45, 6.0);
+    let th = (len * 0.055).max(0.02);
+    let c = o.position;
+    let mut v = Vec::new();
+    let mut i = Vec::new();
+
+    let hub = (len * 0.14).max(th * 2.2);
+    push_box(&mut v, &mut i, c, [hub; 3], gizmo_hub_color(mode));
+
+    for axis in 0..3 {
+        let mut size = [th; 3];
+        size[axis] = len * 2.0;
+        let mut dir = [0.0f32; 3];
+        dir[axis] = 1.0;
+        push_box(&mut v, &mut i, c, size, axis_color(axis));
+        match mode {
+            GizmoMode::Move => push_cone(
+                &mut v,
+                &mut i,
+                [
+                    c[0] + dir[0] * len,
+                    c[1] + dir[1] * len,
+                    c[2] + dir[2] * len,
+                ],
+                dir,
+                th * 5.0,
+                th * 8.0,
+                axis_color(axis),
+            ),
+            GizmoMode::Scale => {
+                let cap = th * 3.0;
+                for s in [-1.0, 1.0] {
+                    push_box(
+                        &mut v,
+                        &mut i,
+                        [
+                            c[0] + dir[0] * len * s,
+                            c[1] + dir[1] * len * s,
+                            c[2] + dir[2] * len * s,
+                        ],
+                        [cap; 3],
+                        axis_color(axis),
+                    );
+                }
+            }
+            GizmoMode::Rotate => {}
+        }
+    }
+    if mode == GizmoMode::Rotate {
+        // Anillo horizontal de 10 cubos: leo el plano del yaw que edita X.
+        let r = len * 0.85;
+        let cap = th * 2.6;
+        for k in 0..10 {
+            let a = std::f32::consts::TAU * (k as f32 / 10.0);
+            push_box(
+                &mut v,
+                &mut i,
+                [c[0] + r * a.cos(), c[1], c[2] + r * a.sin()],
+                [cap; 3],
+                [0.4, 1.8, 2.0],
+            );
+        }
+    }
+    (v, i)
 }
 
 /// Estado completo del editor. El host lo posee y lo presta a los handlers.
@@ -83,6 +227,28 @@ impl Editor {
         self.brush
     }
 
+    /// Geometría del gizmo de la selección actual, o `None` sin selección.
+    pub fn gizmo(&self) -> Option<(Vec<MeshVertex>, Vec<u16>)> {
+        let i = self.selected?;
+        let o = self.doc.objects.get(i)?;
+        Some(gizmo_geometry(o, self.mode))
+    }
+
+    /// La malla que ve el host: documento horneado con realce **más** el
+    /// gizmo anclado al seleccionado. Si el presupuesto `u16` no admite el
+    /// gizmo, se hornea la escena sola: mejor sin puntero que escena truncada.
+    pub fn bake_preview(&self) -> anyhow::Result<(Vec<MeshVertex>, Vec<u16>)> {
+        let (mut vertices, mut indices) = self.doc.bake(self.selected)?;
+        if let Some((gv, gi)) = self.gizmo() {
+            let base = vertices.len();
+            if base + gv.len() <= usize::from(u16::MAX) {
+                vertices.extend(gv);
+                indices.extend(gi.iter().map(|&k| (base + k as usize) as u16));
+            }
+        }
+        Ok((vertices, indices))
+    }
+
     /// La edición exige volver a hornear la malla. El host la limpia tras
     /// reenviar los vértices a GPU.
     pub fn take_dirty(&mut self) -> bool {
@@ -113,7 +279,11 @@ impl Editor {
     }
 
     pub fn set_mode(&mut self, mode: GizmoMode) {
-        self.mode = mode;
+        if mode != self.mode {
+            self.mode = mode;
+            // El gizmo dibujado cambia con la herramienta: hay que rehornear.
+            self.dirty = true;
+        }
     }
 
     /// Rueda del pincel con el botón de ciclo.
@@ -439,5 +609,92 @@ mod tests {
         while e.undo() {}
         assert_eq!(e.doc().objects.len(), 8, "40 altas − 32 pasos de historial");
         assert!(e.doc().validate().is_ok());
+    }
+
+    // ── Gizmo visible ─────────────────────────────────────────────────────────
+
+    fn selected_editor(mode: GizmoMode) -> Editor {
+        let mut e = editor(1); // cubo en [0, 0.5, 5], escala 1
+        e.select(Some(0));
+        e.set_mode(mode);
+        e.take_dirty();
+        e
+    }
+
+    #[test]
+    fn bake_preview_appends_gizmo_only_with_selection() {
+        let e = editor(2);
+        let plain = e.doc().bake(None).unwrap();
+        assert_eq!(
+            e.bake_preview().unwrap().0.len(),
+            plain.0.len(),
+            "sin selección no hay nada que añadir"
+        );
+        let mut e = editor(2);
+        e.select(Some(1));
+        let with = e.bake_preview().unwrap();
+        assert!(with.0.len() > plain.0.len(), "el gizmo entra en la malla");
+        let n = with.0.len() as u16;
+        assert!(
+            with.1.iter().all(|k| *k < n),
+            "los índices del gizmo no se salen de la malla"
+        );
+    }
+
+    #[test]
+    fn gizmo_bars_reach_past_the_selection_from_its_center() {
+        let e = selected_editor(GizmoMode::Move);
+        let c = e.doc().objects[0].position;
+        let (v, _) = e.gizmo().unwrap();
+        for (axis, cc) in c.iter().enumerate() {
+            let far = v
+                .iter()
+                .map(|p| (p.position[axis] - cc).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                far > 1.4,
+                "eje {axis}: la barra debe sobresalir (far={far})"
+            );
+            assert!(far < 2.6, "eje {axis}: el gizmo no puede volar (far={far})");
+        }
+    }
+
+    #[test]
+    fn gizmo_mode_changes_geometry_and_hub() {
+        let o = box_at([0.0, 0.5, 5.0]);
+        let (mv, _) = gizmo_geometry(&o, GizmoMode::Move);
+        let (rv, _) = gizmo_geometry(&o, GizmoMode::Rotate);
+        let (sv, _) = gizmo_geometry(&o, GizmoMode::Scale);
+        assert_ne!(mv.len(), rv.len());
+        assert_ne!(rv.len(), sv.len());
+        assert_eq!(mv[0].color, gizmo_hub_color(GizmoMode::Move));
+        assert_eq!(rv[0].color, gizmo_hub_color(GizmoMode::Rotate));
+        assert_eq!(sv[0].color, gizmo_hub_color(GizmoMode::Scale));
+    }
+
+    #[test]
+    fn gizmo_mode_switch_asks_for_a_rebake() {
+        let mut e = editor(1);
+        e.select(Some(0));
+        assert!(e.take_dirty(), "seleccionar ya ensucia");
+        e.set_mode(GizmoMode::Rotate);
+        assert!(e.take_dirty(), "cambiar de gizmo debe reenviarse a GPU");
+        e.set_mode(GizmoMode::Rotate);
+        assert!(!e.take_dirty(), "el mismo modo no ensucia nada");
+    }
+
+    #[test]
+    fn gizmo_is_skipped_when_the_scene_sits_at_the_vertex_budget() {
+        // 2 730 cubos = 65 520 vértices: caben justos, y los ~130 del gizmo
+        // ya no — la escena debe hornearse sola, nunca truncada.
+        let doc = SceneDocument {
+            objects: (0..2730).map(|_| box_at([0.0, 0.5, 5.0])).collect(),
+        };
+        let mut e = Editor::new(doc);
+        e.select(Some(0));
+        let (v, i) = e.bake_preview().unwrap();
+        assert_eq!(v.len(), 2730 * 24);
+        let maxidx = *i.iter().max().unwrap() as usize;
+        assert!(maxidx < v.len());
     }
 }
