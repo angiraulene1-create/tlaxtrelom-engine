@@ -15,7 +15,9 @@ from pathlib import Path
 from tlaxtrelom_tools.scene import (
     GOLDEN_DIGEST,
     GOLDEN_IMPORT_DIGEST,
+    GOLDEN_LIGHT_DIGEST,
     KIND_CODES,
+    MAX_SCENE_LIGHTS,
     MAX_SCENE_OBJECTS,
     ImportedMesh,
     SceneDocument,
@@ -25,6 +27,7 @@ from tlaxtrelom_tools.scene import (
     fnv1a64,
     golden_scene,
     import_fixture_scene,
+    light_fixture_scene,
     load,
     starter_scene,
 )
@@ -192,6 +195,57 @@ class TestScene(unittest.TestCase):
         blob[4:6] = struct.pack("<H", 1)
         with self.assertRaisesRegex(SceneError, "versión"):
             load(bytes(blob))
+
+    def test_light_fixture_matches_rust(self):
+        doc = light_fixture_scene()
+        self.assertEqual(doc.digest(), GOLDEN_LIGHT_DIGEST)
+        blob = doc.to_bytes()
+        back = load(blob)
+        self.assertEqual(back.to_bytes(), blob)
+        self.assertEqual(back.objects[0].kind, KIND_CODES["light"])
+        # La escala del objeto es el alcance que verá el shader.
+        self.assertEqual(
+            back.lights(),
+            [
+                {
+                    "position": (0.0, 1.5, 6.0),
+                    "color": (f32(1.3), f32(1.18), f32(0.98)),
+                    "range": 6.0,
+                }
+            ],
+        )
+
+    def test_light_cap_is_the_shader_slot_count(self):
+        lights = [
+            SceneObject(
+                kind=KIND_CODES["light"],
+                position=(float(i), 1.5, 6.0),
+                scale=(6.0, 6.0, 6.0),
+                color=(1.0, 0.9, 0.8),
+            )
+            for i in range(MAX_SCENE_LIGHTS + 1)
+        ]
+        with self.assertRaisesRegex(SceneError, "demasiadas luces"):
+            SceneDocument(lights).to_bytes()
+        # Con el techo justo, `lights()` devuelve todas, en orden.
+        ok = SceneDocument(lights[:MAX_SCENE_LIGHTS])
+        self.assertEqual(len(ok.lights()), MAX_SCENE_LIGHTS)
+        self.assertEqual([l["position"][0] for l in ok.lights()], list(range(4)))
+
+    def test_rejects_black_light(self):
+        obj = SceneObject(
+            kind=KIND_CODES["light"],
+            position=(0.0, 1.5, 6.0),
+            color=(0.0, 0.0, 0.0),
+        )
+        with self.assertRaisesRegex(SceneError, "radiancia"):
+            SceneDocument([obj]).to_bytes()
+
+    def test_kind_past_light_is_still_invalid(self):
+        # Añadir el kind 8 no afloja la frontera: el 9 sigue siendo error duro.
+        obj = SceneObject(kind=9, position=(0.0, 0.0, 0.0))
+        with self.assertRaisesRegex(SceneError, "primitiva inválida"):
+            SceneDocument([obj]).to_bytes()
 
 
 if __name__ == "__main__":

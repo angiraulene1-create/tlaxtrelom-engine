@@ -72,7 +72,7 @@ cargo xtask native-test   # smoke test de la ABI C++ (geometría)
 cargo xtask spatial       # smoke test C de la cinemática espacial (Zig no se compila)
 cargo xtask harmonyos     # smoke test del puente HarmonyOS
 cargo xtask shaders       # GLSL→SPIR-V con glslc + spirv-val
-cargo xtask python        # 58 tests Python
+cargo xtask python        # 62 tests Python
 cargo xtask lua           # 14 tests Lua
 cargo xtask node          # 24 tests TypeScript
 cargo xtask dotnet        # tests del SDK C#
@@ -81,7 +81,7 @@ cargo xtask docs          # enlaces locales de la documentación
 ```
 
 Referencias verificadas: `cargo test -p tlaxtrelom-core --all-features` deja
-186 pruebas pasando y 4 ignoradas (GPU); sin features, 185. En `xtask`, otras
+197 pruebas pasando y 5 ignoradas (GPU); sin features, 196. En `xtask`, otras
 18 sobre el empaquetado.
 
 La matriz de CI (`cargo xtask ci`) ejecuta, en este orden:

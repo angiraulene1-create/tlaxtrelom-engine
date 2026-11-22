@@ -103,6 +103,32 @@ explícita y no un accidente.
   (~543 fps), 2.5d y 4d (~1128 fps), errores=0, y con archivos inexistentes o
   basura avisando sin abortar; 186 pruebas Rust (+16) y 58 Python (+9).
 
+- **Luces puntuales editables (`L`):** el documento gana un `kind` nuevo,
+  `Light` (8), que **no** cambia el layout TLXSC —sigue midiendo 52 B por objeto
+  y `TLXSC_VERSION` sigue en 2, porque un archivo viejo nunca contiene ese
+  valor— y reaprovecha los campos existentes: el `color` es la radiancia (0..4
+  por canal) y `scale_max` el alcance en metros, así que el gizmo de escala y la
+  entrada numérica `T` ajustan la potencia de la luz sin código nuevo. Techo de
+  `MAX_SCENE_LIGHTS = 4`, que es el de ranuras del uniform; `SceneDocument::validate`
+  lo impone y `Editor::add_light` rechaza la quinta **antes** de tocar el
+  historial (igual que `add_mesh`). `bake` dibuja en cada luz un cubo marcador de
+  arista fija (24 vértices, no escalado con el alcance) autoiluminado al triple
+  de su radiancia, para que se vea donde la propia luz no llega; el radio
+  pinchable del marcador tampoco crece con el alcance. En GPU, `SceneUniforms`
+  pasa de 144 a 272 B con un bloque `LightSlots` (4 × posición+alcance y 4 ×
+  radiancia+banderín de uso) y `scene3d.wgsl` suma un Lambert con caída cuadrática
+  recortada al alcance, sobre la misma rama iluminada de los siete modos
+  dimensionales (el 2D `unlit` sigue sin tocarla). `Renderer::set_lights` se
+  llama desde `sync_editor_mesh` y desde la carga inicial, así que una escena
+  guardada con luces se ve iluminada sin editar nada. Verificado en GPU real:
+  prueba `--ignored` A/B sobre píxeles (luz de 6 m aclara >40 píxeles y ninguna
+  baja de brillo; la misma luz con alcance 0.2 m no pinta nada), ventana en los
+  siete modos y en MSAA 1/2/4 + estéreo con errores=0 (~488–1007 fps), y un
+  `.tlxscene` escrito por Python y leído por Rust con el mismo digest. El espejo
+  `scene.py` gana `light`, el mismo techo y un **tercer** fixture dorado
+  compartido (`0xed44_6077_76dc_8c88`). 197 pruebas Rust (+11, 5 de GPU) y 62
+  Python (+4).
+
 ### Cambiado
 
 - **Formato `.tlxscene` a v2 (ruptura):** el registro de objeto pasa a llevar
@@ -117,6 +143,12 @@ explícita y no un accidente.
 
 ### Corregido
 
+- **`I` de importación no hacía nada:** la puerta de teclas del editor filtraba
+  `"1" | "2" | "3" | "b" | "n" | "x" | "z" | "y" | "g" | "c" | "v" | "t" | "m"`
+  mientras el `match` interno ya tenía rama para `"i"`, de modo que el hotkey
+  nacido en la entrega anterior estaba vivo en el `HELP` y muerto en el teclado
+  —solo funcionaba el `--import` de arranque. La puerta y las ramas comparten
+  ahora la lista, con `l` de luz incluido.
 - `--edit --scene <ruta>` con ruta inexistente ya no aborta el arranque: el
   editor crea la escena nueva sobre marcha (guardará en esa ruta con `o`);
   fuera del editor, cargar un `.tlxscene` que no existe sigue siendo error.

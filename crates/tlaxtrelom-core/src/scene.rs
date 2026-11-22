@@ -30,6 +30,11 @@ pub const TLXSC_MAGIC: u32 = 0x5358_4c54;
 /// 2 añade la tabla de mallas importadas tras los registros de objetos y usa 2
 /// de los 3 bytes reservados del registro como `mesh_index`. El registro sigue
 /// midiendo 52 B; una escena sin mallas difiere de v1 solo en este campo.
+///
+/// Las luces no suben la versión: ocupan el `kind` nuevo 8 dentro del mismo
+/// registro, así que un archivo v2 sin luces es idéntico byte a byte al de
+/// siempre y los lectores viejos las rechazan por `kind` inválido (nunca las
+/// interpretan mal).
 pub const TLXSC_VERSION: u16 = 2;
 /// Tope de objetos por documento: con 16 B por objeto el archivo completo
 /// queda acotado y `bake` no puede crecer sin límite.
@@ -51,11 +56,15 @@ pub enum PrimitiveKind {
     Cone,
     /// Geometría arbitraria importada (OBJ) guardada en `SceneDocument::meshes`.
     Mesh,
+    /// Punto de luz. No es pincel: se crea con `L`. Reaprovecha los campos del
+    /// registro —color = radiancia, `scale_max` = alcance en metros— así que el
+    /// layout TLXSC no cambia: los archivos viejos nunca contienen este `kind`.
+    Light,
 }
 
 impl PrimitiveKind {
-    /// Las siete primitivas procedurales ciclables con el pincel. `Mesh` queda
-    /// fuera: solo existe como objeto importado, nunca como pincel vacío.
+    /// Las siete primitivas procedurales ciclables con el pincel. `Mesh` y
+    /// `Light` quedan fuera: solo existen como importación o como fuente de luz.
     pub const ALL: [Self; 7] = [
         Self::Cube,
         Self::Quad,
@@ -76,6 +85,7 @@ impl PrimitiveKind {
             5 => Some(Self::Cylinder),
             6 => Some(Self::Cone),
             7 => Some(Self::Mesh),
+            8 => Some(Self::Light),
             _ => None,
         }
     }
@@ -97,12 +107,25 @@ impl PrimitiveKind {
             Self::Cylinder => (0.5f32 * 0.5 + 0.25).sqrt(), // radio 0.5, alta 1
             Self::Cone => 0.75,
             Self::Mesh => 0.5, // sobrescrito por el radio real del pool
+            Self::Light => LIGHT_PICK_RADIUS,
         }
     }
 }
 
 /// Segmentación de las primitivas curvas horneadas (equilátera, como el disco).
 pub const CURVE_SEGMENTS: u16 = 24;
+
+/// Tope de luces por documento: el bloque de uniforms del shader reserva
+/// exactamente tantas ranuras, así que admitir más ocultaría luz que la GPU no
+/// puede ver.
+pub const MAX_SCENE_LIGHTS: usize = 4;
+
+/// Arista del cubo marcador que `bake` dibuja en la posición de cada luz.
+const LIGHT_MARKER_SIZE: f32 = 0.24;
+
+/// Radio de selección del marcador de una luz: la semidiagonal del cubo es
+/// 0.208, así que 0.24 da holgura suficiente para pincharlo desde lejos.
+const LIGHT_PICK_RADIUS: f32 = LIGHT_MARKER_SIZE;
 
 /// Segmentos del disco horneado (mismo orden que la escena 2D de demo).
 pub const DISC_SEGMENTS: u16 = 24;
@@ -128,8 +151,13 @@ pub struct SceneObject {
 impl SceneObject {
     /// Centro y radio del bounding sphere en espacio de mundo local. Para
     /// `Mesh` el radio sale del pool (`meshes`); si el índice no está (aún) en
-    /// el pool, cae al radio procedural de reserva: nunca revienta.
+    /// el pool, cae al radio procedural de reserva: nunca revienta. `Light` es
+    /// la excepción que **no** escala con `scale_max`: ahí la escala guarda el
+    /// alcance de la luz, y el marcador pinchable mantiene su tamaño fijo.
     pub fn bound(&self, meshes: &MeshPool) -> ([f32; 3], f32) {
+        if self.kind == PrimitiveKind::Light {
+            return (self.position, self.kind.local_radius());
+        }
         let local = match self.kind {
             PrimitiveKind::Mesh => meshes
                 .get(self.mesh_index as usize)
@@ -168,8 +196,24 @@ impl SceneObject {
         if self.color.iter().any(|c| !(0.0..=4.0).contains(c)) {
             bail!("objeto {:?}: color fuera de [0, 4]", self.kind);
         }
+        if self.kind == PrimitiveKind::Light && self.color.iter().all(|c| *c <= 0.0) {
+            bail!("luz sin radiancia: el color debe tener algún canal positivo");
+        }
         Ok(())
     }
+}
+
+/// Punto de luz listo para el shader, extraído de un objeto [`PrimitiveKind::Light`].
+///
+/// Es la única representación que necesita el GPU: el resto del objeto
+/// (rotación, escala por eje) son datos del documento. El color **es** la
+/// intensidad —radiancia lineal por canal, 0..4— y el alcance sale de
+/// `scale_max`, de modo que escalar la luz con el gizmo ensancha su radio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneLight {
+    pub position: [f32; 3],
+    pub color: [f32; 3],
+    pub range: f32,
 }
 
 /// Malla arbitraria importada (OBJ) que un objeto `Mesh` instancia. Los
@@ -321,6 +365,16 @@ impl SceneDocument {
             );
         }
         self.meshes.validate()?;
+        let lights = self
+            .objects
+            .iter()
+            .filter(|o| o.kind == PrimitiveKind::Light)
+            .count();
+        if lights > MAX_SCENE_LIGHTS {
+            bail!(
+                "demasiadas luces: {lights} (el shader admite {MAX_SCENE_LIGHTS}; borra alguna con «x»)"
+            );
+        }
         for o in &self.objects {
             o.validate()?;
             if o.kind == PrimitiveKind::Mesh && o.mesh_index as usize >= self.meshes.len() {
@@ -452,6 +506,9 @@ impl SceneDocument {
                         i,
                     )?;
                 }
+                PrimitiveKind::Light => {
+                    bake_light_marker(&mut vertices, &mut indices, o, color)?;
+                }
                 kind => {
                     let (lv, li) = local_primitive(kind);
                     bake_into(&mut vertices, &mut indices, &lv, &li, o, color, i)?;
@@ -460,6 +517,58 @@ impl SceneDocument {
         }
         Ok((vertices, indices))
     }
+
+    /// Las luces del documento en el orden en que aparecen, truncadas al techo
+    /// del shader. Un documento que valida nunca tiene más de
+    /// [`MAX_SCENE_LIGHTS`]; el `take` es una red de seguridad para cargas de
+    /// terceros, no una forma de ignorar el límite.
+    pub fn lights(&self) -> Vec<SceneLight> {
+        self.objects
+            .iter()
+            .filter(|o| o.kind == PrimitiveKind::Light)
+            .take(MAX_SCENE_LIGHTS)
+            .map(|o| SceneLight {
+                position: o.position,
+                color: o.color,
+                range: o.scale_max(),
+            })
+            .collect()
+    }
+}
+
+/// Vuelca el marcador de una luz: un cubo pequeño autoiluminado fija en la
+/// posición de la fuente. Su arista **no** depende de la escala del objeto
+/// (esa escala es el alcance de la luz, no su tamaño), así que se escribe en
+/// coordenadas de mundo directamente en vez de pasar por `bake_into`.
+fn bake_light_marker(
+    vertices: &mut Vec<MeshVertex>,
+    indices: &mut Vec<u16>,
+    o: &SceneObject,
+    color: [f32; 3],
+) -> Result<()> {
+    // `push_box` escribe 4 vértices por cara, no 8 compartidos.
+    if vertices.len() + 24 > usize::from(u16::MAX) {
+        bail!(
+            "la escena supera el presupuesto de {} vértices (índices u16)",
+            u16::MAX
+        );
+    }
+    // El marcador se pinta con la propia radiancia de la luz multiplicada, para
+    // que sea visible también donde la luz no alcanza. No es geometría de
+    // escena: no puede inflar colores por encima del techo de [0, 4].
+    let emissive = [
+        (color[0] * 3.0).min(4.0),
+        (color[1] * 3.0).min(4.0),
+        (color[2] * 3.0).min(4.0),
+    ];
+    push_box(
+        vertices,
+        indices,
+        o.position,
+        [LIGHT_MARKER_SIZE; 3],
+        emissive,
+    );
+    Ok(())
 }
 
 /// Vuelca una geometría local (primitiva procedural o malla del pool) ya
@@ -499,8 +608,9 @@ fn bake_into(
 }
 
 /// Primitiva local en el espacio del objeto (centro en el origen, tamaño 1).
-/// `Mesh` no genera geometría propia: la suya vive en el pool y `bake` la toma
-/// de allí; aquí devuelve vacío por ser la rama exhaustiva del `match`.
+/// `Mesh` y `Light` no generan geometría propia: la del `Mesh` vive en el pool
+/// y el marcador de la luz se hornea aparte ([`bake_light_marker`]); aquí
+/// devuelven vacío por ser la rama exhaustiva del `match`.
 pub fn local_primitive(kind: PrimitiveKind) -> (Vec<MeshVertex>, Vec<u16>) {
     let mut v = Vec::new();
     let mut i = Vec::new();
@@ -541,7 +651,7 @@ pub fn local_primitive(kind: PrimitiveKind) -> (Vec<MeshVertex>, Vec<u16>) {
             CURVE_SEGMENTS,
             white,
         ),
-        PrimitiveKind::Mesh => {}
+        PrimitiveKind::Mesh | PrimitiveKind::Light => {}
     }
     (v, i)
 }
@@ -935,6 +1045,157 @@ mod tests {
             .all(|(a, b)| a.position == b.position));
     }
 
+    fn light(at: [f32; 3], range: f32) -> SceneObject {
+        SceneObject {
+            kind: PrimitiveKind::Light,
+            position: at,
+            rotation: [0.0; 3],
+            scale: [range; 3],
+            color: [1.2, 0.9, 0.6],
+            mesh_index: 0,
+        }
+    }
+
+    #[test]
+    fn light_kind_reuses_the_record_without_changing_the_layout() {
+        let s = SceneDocument {
+            objects: vec![
+                light([0.0, 1.5, 6.0], 6.0),
+                SceneObject {
+                    kind: PrimitiveKind::Cube,
+                    position: [1.0, 0.0, 0.0],
+                    rotation: [0.0; 3],
+                    scale: [1.0; 3],
+                    color: [0.5; 3],
+                    mesh_index: 0,
+                },
+            ],
+            meshes: MeshPool::default(),
+        };
+        s.validate().expect("una luz y un cubo caben");
+        let bytes = s.to_bytes();
+        assert_eq!(
+            bytes.len(),
+            8 + 2 * RECORD_BYTES + 2 + FOOTER_BYTES,
+            "el registro de la luz mide lo mismo que cualquier otro"
+        );
+        let back = SceneDocument::from_bytes(&bytes).expect("round trip");
+        assert_eq!(back, s);
+        assert_eq!(back.objects[0].kind, PrimitiveKind::Light);
+        // Un `kind` 9 sigue siendo inválido: la puerta nueva no afloja el resto.
+        let mut bad = bytes.clone();
+        bad[8] = 9;
+        let body = bad.len() - FOOTER_BYTES;
+        let digest = hash64(&bad[..body], 0);
+        bad[body..].copy_from_slice(&digest.to_le_bytes());
+        assert!(SceneDocument::from_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn light_range_and_color_come_from_scale_and_color() {
+        let s = SceneDocument {
+            objects: vec![light([1.0, 2.0, 3.0], 6.0)],
+            meshes: MeshPool::default(),
+        };
+        let out = s.lights();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(out[0].range, 6.0);
+        assert_eq!(out[0].color, [1.2, 0.9, 0.6]);
+        // Una luz con todos los canales a 0 no ilumina nada: se rechaza, no se
+        // ignora en silencio, para que el editor avise al teclear colores.
+        assert!(SceneDocument {
+            objects: vec![SceneObject {
+                color: [0.0, 0.0, 0.0],
+                ..light([0.0; 3], 2.0)
+            }],
+            meshes: MeshPool::default(),
+        }
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("radiancia"));
+    }
+
+    #[test]
+    fn light_cap_is_enforced_at_the_shader_limit() {
+        let s = SceneDocument {
+            objects: (0..=MAX_SCENE_LIGHTS)
+                .map(|i| light([i as f32, 1.5, 6.0], 5.0))
+                .collect(),
+            meshes: MeshPool::default(),
+        };
+        let err = s.validate().unwrap_err();
+        assert!(err.to_string().contains("luces"), "{err}");
+        // Con una menos, la escena valida y todas viajan al uniform.
+        let ok = SceneDocument {
+            objects: s.objects[..MAX_SCENE_LIGHTS].to_vec(),
+            meshes: MeshPool::default(),
+        };
+        ok.validate().expect("el techo es inclusivo");
+        assert_eq!(ok.lights().len(), MAX_SCENE_LIGHTS);
+    }
+
+    #[test]
+    fn light_bakes_a_fixed_marker_that_ignores_its_range() {
+        let near = SceneDocument {
+            objects: vec![light([2.0, 1.0, -4.0], 0.5)],
+            meshes: MeshPool::default(),
+        };
+        let far = SceneDocument {
+            objects: vec![light([2.0, 1.0, -4.0], 40.0)],
+            meshes: MeshPool::default(),
+        };
+        let (a, ai) = near.bake(&[]).expect("marcador horneable");
+        let (b, bi) = far.bake(&[]).expect("marcador horneable");
+        // 24 vértices del cubo marcador (4 por cara), los mismos con 0.5 m que
+        // con 40 m.
+        assert_eq!(a.len(), 24);
+        assert_eq!(a.len(), b.len());
+        assert_eq!(ai.len(), 36);
+        assert_eq!(ai.len(), bi.len());
+        assert!(a.iter().zip(&b).all(|(x, y)| x.position == y.position));
+        // Centrado en la posición de la luz y con la arista fija.
+        let sum = a.iter().fold([0.0f32; 3], |mut acc, v| {
+            for (slot, got) in acc.iter_mut().zip(v.position) {
+                *slot += got;
+            }
+            acc
+        });
+        let n = a.len() as f32;
+        let centroid = [sum[0] / n, sum[1] / n, sum[2] / n];
+        for (got, want) in centroid.iter().zip([2.0f32, 1.0, -4.0]) {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "el marcador se ancla a la posición de la luz: {centroid:?}"
+            );
+        }
+        let xs: Vec<f32> = a.iter().map(|v| v.position[0]).collect();
+        let width = xs
+            .iter()
+            .fold((f32::MAX, f32::MIN), |acc, &x| (acc.0.min(x), acc.1.max(x)));
+        assert!(
+            (width.1 - width.0 - LIGHT_MARKER_SIZE).abs() < 1e-6,
+            "arista del marcador {} vs {LIGHT_MARKER_SIZE}",
+            width.1 - width.0
+        );
+        // El marcador brilla más que la radiancia de la luz para verse en la
+        // oscuridad, sin pasarse del techo de color del documento.
+        assert!(a.iter().all(|v| v.color[0] > 1.2 && v.color[0] <= 4.0));
+    }
+
+    #[test]
+    fn light_bound_stays_pickable_at_any_range() {
+        let meshes = MeshPool::default();
+        let (_, small) = light([0.0; 3], 0.5).bound(&meshes);
+        let (_, huge) = light([0.0; 3], 200.0).bound(&meshes);
+        assert_eq!(small, huge, "alcance ≠ tamaño pinchable");
+        assert!(
+            huge < 1.0,
+            "una luz no puede ocupar media escena al pincharla"
+        );
+    }
+
     /// Fixture canónico compartido con `python/tlaxtrelom_tools/scene.py`:
     /// una primitiva con valores exactos en `f32`. Si este hash cambia, el
     /// fixture Python cambia con él (regla de `docs/07` §4).
@@ -977,6 +1238,27 @@ mod tests {
         let back = SceneDocument::from_bytes(&fixture.to_bytes()).expect("TLXSC v2 legible");
         assert_eq!(back, fixture);
         assert_eq!(back.meshes.get(0).map(|m| m.radius), Some(1.0));
+    }
+
+    /// Tercer fixture compartido con Python: una luz editable, para que el
+    /// `kind` 8 signifique exactamente lo mismo en los dos serializadores.
+    #[test]
+    fn golden_light_fixture_matches_python_tool() {
+        let fixture = SceneDocument {
+            objects: vec![SceneObject {
+                kind: PrimitiveKind::Light,
+                position: [0.0, 1.5, 6.0],
+                rotation: [0.0; 3],
+                scale: [6.0, 6.0, 6.0],
+                color: [1.3, 1.18, 0.98],
+                mesh_index: 0,
+            }],
+            meshes: MeshPool::default(),
+        };
+        assert_eq!(fixture.digest(), 0xed44_6077_76dc_8c88);
+        let back = SceneDocument::from_bytes(&fixture.to_bytes()).expect("TLXSC con luz legible");
+        assert_eq!(back, fixture);
+        assert_eq!(back.lights().len(), 1);
     }
 
     /// Triángulo canónico del fixture de importación.

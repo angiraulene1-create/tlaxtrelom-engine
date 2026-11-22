@@ -13,6 +13,10 @@ los mismos bytes.
 La v2 añade geometría externa: los objetos `mesh` instanician una malla del
 pool por índice. El radio de cada malla es derivable, así que no se escribe: se
 recalcula al cargar, igual que en Rust.
+
+Las luces editables tampoco suben la versión: `light` ocupa el `kind` 8 dentro
+del mismo registro, con el color como radiancia y la escala como alcance. El
+techo de `MAX_SCENE_LIGHTS` es el del bloque de uniforms del shader.
 """
 
 from __future__ import annotations
@@ -35,9 +39,22 @@ _MESH_HEADER = struct.Struct("<HH")  # recuento de vértices + de índices
 _MESH_VERTEX = struct.Struct("<9f")  # posición + normal + color base
 _FOOTER = struct.Struct("<Q")
 
-KIND_NAMES = ("cube", "quad", "disc", "pyramid", "sphere", "cylinder", "cone", "mesh")
+KIND_NAMES = (
+    "cube",
+    "quad",
+    "disc",
+    "pyramid",
+    "sphere",
+    "cylinder",
+    "cone",
+    "mesh",
+    "light",
+)
 KIND_CODES = {name: i for i, name in enumerate(KIND_NAMES)}
 MESH_KIND = KIND_CODES["mesh"]
+LIGHT_KIND = KIND_CODES["light"]
+#: Techo del bloque de uniforms del shader: más luces no caben en la GPU.
+MAX_SCENE_LIGHTS = 4
 
 
 class SceneError(ValueError):
@@ -94,6 +111,8 @@ class SceneObject:
             raise SceneError("color fuera de [0, 4]")
         if not 0 <= self.mesh_index <= MAX_U16:
             raise SceneError(f"mesh_index inválido {self.mesh_index}")
+        if self.kind == LIGHT_KIND and not any(c > 0.0 for c in self.color):
+            raise SceneError("luz sin radiancia: el color debe tener algún canal positivo")
 
 
 @dataclass
@@ -146,6 +165,11 @@ class SceneDocument:
             raise SceneError(f"demasiados objetos: {len(self.objects)}")
         if len(self.meshes) > MAX_U16:
             raise SceneError(f"demasiadas mallas importadas: {len(self.meshes)}")
+        lights = sum(1 for o in self.objects if o.kind == LIGHT_KIND)
+        if lights > MAX_SCENE_LIGHTS:
+            raise SceneError(
+                f"demasiadas luces: {lights} (el shader admite {MAX_SCENE_LIGHTS})"
+            )
         for i, mesh in enumerate(self.meshes):
             try:
                 mesh.validate()
@@ -161,6 +185,27 @@ class SceneDocument:
                     f"objeto {i}: mesh_index {obj.mesh_index} fuera del pool "
                     f"({len(self.meshes)} mallas)"
                 )
+
+    def lights(self) -> list[dict[str, object]]:
+        """Las luces del documento, en el orden y con el techo que vería el shader.
+
+        `range` sale de la escala del objeto (`scale_max` en Rust): escalar una
+        luz con el gizmo ensancha su alcance, no su marcador.
+        """
+        out: list[dict[str, object]] = []
+        for obj in self.objects:
+            if obj.kind != LIGHT_KIND:
+                continue
+            if len(out) == MAX_SCENE_LIGHTS:
+                break
+            out.append(
+                {
+                    "position": tuple(f32(x) for x in obj.position),
+                    "color": tuple(f32(x) for x in obj.color),
+                    "range": max(f32(x) for x in obj.scale),
+                }
+            )
+        return out
 
     def _body(self) -> bytes:
         """Bytes canónicos previos al pie: cabecera, registros y tabla de mallas."""
@@ -344,6 +389,28 @@ def import_fixture_scene() -> SceneDocument:
             )
         ],
         meshes=[mesh],
+    )
+
+
+#: Escena con una sola luz editable: el `kind` 8 comparte registro y semántica
+#: (color = radiancia, escala = alcance), así que también necesita un byte a
+#: byte compartido. En Rust es
+#: `scene::tests::golden_light_fixture_matches_python_tool`.
+GOLDEN_LIGHT_DIGEST = 0xED44_6077_76DC_8C88
+DEFAULT_LIGHT_RANGE = 6.0
+
+
+def light_fixture_scene() -> SceneDocument:
+    return SceneDocument(
+        [
+            SceneObject(
+                kind=LIGHT_KIND,
+                position=(0.0, 1.5, 6.0),
+                rotation=(0.0, 0.0, 0.0),
+                scale=(DEFAULT_LIGHT_RANGE,) * 3,
+                color=(1.3, 1.18, 0.98),
+            )
+        ]
     )
 
 

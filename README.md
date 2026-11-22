@@ -108,7 +108,7 @@ cargo run -p tlaxtrelom-core --bin tlaxtrelom -- --stereo
 make -C native/tlaxtrelom-geometry test
 make -C native/tlaxtrelom-spatial test
 make -C native/tlaxtrelom-harmonyos test
-cargo test -p tlaxtrelom-core --all-features   # 186 pruebas, 4 de GPU en --ignored
+cargo test -p tlaxtrelom-core --all-features   # 197 pruebas, 5 de GPU en --ignored
 
 # 5. Herramientas de autoría
 (cd python && python3 -m tlaxtrelom_tools.cli selftest)
@@ -144,7 +144,7 @@ cualquier otro flag es un error duro, nunca un *silent ignore*.
 | `--windowed` / `--stereo` / `--headless` / `--selftest` | modo de ejecución (ventana, estéreo side-by-side, sin GPU) |
 | `--scene <archivo>` | carga una escena `.tlxscene` en la ventana (formato TLXSC, ver `docs/`) |
 | `--import <archivo.obj>` | importa una malla Wavefront como objeto editable del documento (requiere `--edit`) |
-| `--edit` | editor de escenas con gizmos 3D visibles (barras RGB por eje; hub amarillo/cian/blanco según modo): `Tab`/click-derecho seleccionar, **Shift+click** añade/quita del grupo, `G` selecciona todo, arrastrar con click-derecho mueve la selección entera, `1/2/3` mover/rotar/escalar, `B` pincel, `N` crear, `C` copiar, `V` pegar, `X` borrar, `Z` undo, `Y` redo, `T` entrada numérica (dígitos + `Enter` aplica el valor absoluto a la selección, `Esc` cancela; el campo y el texto se leen en el título de la ventana), `M` guardar como (se escribe la ruta destino en el título, `Enter` salva ahí y `Esc` cancela; con un modal abierto la locomoción WASD se silencia), `I` importar `.obj` (el mismo modal, pero la ruta tecleada es una fuente que `Enter` añade como objeto), `O` guardar (usa la última ruta de `--scene` o de `M`); con ruta inexistente arranca escena nueva |
+| `--edit` | editor de escenas con gizmos 3D visibles (barras RGB por eje; hub amarillo/cian/blanco según modo): `Tab`/click-derecho seleccionar, **Shift+click** añade/quita del grupo, `G` selecciona todo, arrastrar con click-derecho mueve la selección entera, `1/2/3` mover/rotar/escalar, `B` pincel, `N` crear, `C` copiar, `V` pegar, `X` borrar, `Z` undo, `Y` redo, `T` entrada numérica (dígitos + `Enter` aplica el valor absoluto a la selección, `Esc` cancela; el campo y el texto se leen en el título de la ventana), `M` guardar como (se escribe la ruta destino en el título, `Enter` salva ahí y `Esc` cancela; con un modal abierto la locomoción WASD se silencia), `I` importar `.obj` (el mismo modal, pero la ruta tecleada es una fuente que `Enter` añade como objeto), `L` luz puntual (tope de 4; su escala es el alcance y se ve como un cubito emisivo), `O` guardar (usa la última ruta de `--scene` o de `M`); con ruta inexistente arranca escena nueva |
 | `--sim-hz <Hz>` | frecuencia de simulación [30, 480] (120) |
 | `--fps <Hz>` | tasa objetivo de presentación (120) |
 | `--ipd-mm <mm>` | distancia interpupilar (63) |
@@ -209,9 +209,9 @@ Ver [Tlaxtrelom IR](docs/03-tlaxtrelom-ir.md).
 - Coordenadas de dos capas (`coords.rs`): anclaje global `WorldOrigin` en `f64`
   + offset de render en `f32`, con rebase a 1024 m y `--sector` hasta 1e8 m.
   Sin límite de arena ni colapso de estéreo por alejamiento del origen.
-- Pipeline Python (58 tests), runtime Lua (14 tests), tooling TypeScript
+- Pipeline Python (62 tests), runtime Lua (14 tests), tooling TypeScript
   (24 tests) y los smoke de ABI de geometría C++, spatial C y HarmonyOS verdes.
-  En Rust: 190 `#[test]` en `tlaxtrelom-core` (186 corren con `--all-features`; 4 de
+  En Rust: 202 `#[test]` en `tlaxtrelom-core` (197 corren con `--all-features`; 5 de
   GPU tras `--ignored`) y 18 en `xtask`.
 - FullDive: contrato de decoder, transporte *mock*/replay, gate, watchdog y
   presupuesto RT. Es un **complemento experimental opt-in**: `Config::default()`

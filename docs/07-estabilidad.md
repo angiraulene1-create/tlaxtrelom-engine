@@ -156,11 +156,11 @@ fixture.
 
 | Capa | Estado actual | Comando |
 |---|---|---|
-| Rust (`tlaxtrelom-core`, `--all-features`) | 186 pasan, 4 ignoradas | `cargo test -p tlaxtrelom-core --all-features` |
-| Rust (sin features) | 185 pasan | `cargo test -p tlaxtrelom-core` |
+| Rust (`tlaxtrelom-core`, `--all-features`) | 197 pasan, 5 ignoradas | `cargo test -p tlaxtrelom-core --all-features` |
+| Rust (sin features) | 196 pasan | `cargo test -p tlaxtrelom-core` |
 | Rust (`xtask`, empaquetado y validación de `packaging/`) | 18 pasan | `cargo test -p xtask` |
-| GPU offscreen (ignoradas, requieren hardware local) | 3 | `cargo test -- --ignored` |
-| Python | 49 pasan | `cd python && python3 -m unittest discover -s tests` |
+| GPU offscreen (ignoradas, requieren hardware local) | 5 | `cargo test -- --ignored` |
+| Python | 62 pasan | `cd python && python3 tests/test_<módulo>.py` (discover no funciona: `tests/` no es importable) |
 | Lua | 14 pasan | `lua script/tests/run.lua` |
 | TypeScript | 24 pasan | `cd tools/tlaxtrelom-ts && node --test tests` |
 | C++ geometría (ABI + TLXG v2) | smoke test en verde | `make -C native/tlaxtrelom-geometry test` |

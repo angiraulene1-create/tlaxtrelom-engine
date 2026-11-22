@@ -160,6 +160,9 @@ impl Engine {
                 .bake(&[])
                 .context("la escena no se pudo hornear en la malla de escena")?;
             renderer.replace_scene_mesh(&gpu.device, &vertices, &indices);
+            // Las luces del archivo también entran: sin esto una escena
+            // guardada con `L` se vería a oscuras hasta la primera edición.
+            renderer.set_lights(&doc.lights());
             eprintln!(
                 "[tlaxtrelom] escena cargada: {} objetos, digest {:016x}{}",
                 doc.objects.len(),
@@ -537,6 +540,10 @@ impl Engine {
             Ok((vertices, indices)) => {
                 self.renderer
                     .replace_scene_mesh(&self.gpu.device, &vertices, &indices);
+                // Las luces no viajan en la malla: son uniforms, así que se
+                // reenvían en cada rehornado (crear/borrar/mover/escalar).
+                let lights = editor.doc().lights();
+                self.renderer.set_lights(&lights);
             }
             Err(err) => eprintln!("[tlaxtrelom] aviso: edición no horneable: {err}"),
         }
@@ -578,7 +585,8 @@ impl Engine {
         }
         match key {
             // `g` de grupo, no `a`: esa la consume la locomoción WASD.
-            "1" | "2" | "3" | "b" | "n" | "x" | "z" | "y" | "g" | "c" | "v" | "t" | "m" => {
+            "1" | "2" | "3" | "b" | "n" | "x" | "z" | "y" | "g" | "c" | "v" | "t" | "m" | "i"
+            | "l" => {
                 if let Some(editor) = &mut self.editor {
                     match key {
                         "1" => editor.set_mode(GizmoMode::Move),
@@ -628,6 +636,16 @@ impl Engine {
                         "m" => editor.begin_path_edit(),
                         // `I` abre el mismo modal, pero la ruta es una fuente `.obj`.
                         "i" => editor.begin_import_edit(),
+                        // `L` planta una luz frente al jugador, por encima del
+                        // suelo y dentro del techo de `MAX_SCENE_LIGHTS`.
+                        "l" => {
+                            let p = self.world.player.position;
+                            let (sin_yaw, cos_yaw) = self.world.player.yaw.sin_cos();
+                            let at = [p[0] + sin_yaw * 3.0, p[1].max(1.6), p[2] + cos_yaw * 3.0];
+                            if let Err(err) = editor.add_light(at) {
+                                eprintln!("[tlaxtrelom] aviso: {err}");
+                            }
+                        }
                         _ => {}
                     }
                 }

@@ -367,6 +367,7 @@ OPCIONES:
                             G grupo entero, C copiar, V pegar, O guardar,
                             M guardar como (escribe la ruta + Enter salva),
                             I importar .obj (escribe la ruta + Enter),
+                            L luz puntual (4 como máximo; escalarla = su alcance),
                             T valor numérico (dígitos + Enter aplica, Esc cancela),
                             click-derecho seleccionar y arrastrar gizmo,
                             Shift+click añade/quita del grupo)

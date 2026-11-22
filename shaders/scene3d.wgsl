@@ -8,6 +8,13 @@
 // Entrega COLOR LINEAL de rango alto al target HDR del frame; el tone-mapping
 // vive exclusivamente en `present.wgsl`.
 
+struct LightSlots {
+    // Cuatro ranuras fijas, en el mismo orden que `LightSlots` en Rust
+    // (assert de tamaño en `renderer.rs`).
+    pos: array<vec4<f32>, 4>,   // xyz = posición, w = alcance en metros
+    color: array<vec4<f32>, 4>, // rgb = radiancia, w = 1 si la ranura existe
+};
+
 struct SceneUniforms {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>, // xyz = posición de cámara, w = tiempo
@@ -20,6 +27,8 @@ struct SceneUniforms {
     // x = apertura de confort de la sesión XR (1 = sin viñeta, 0.4 = máxima
     // chiusura); yzw reservado. Alimenta la viñeta anti-cinetosis del fragment.
     comfort: vec4<f32>,
+    // Luces puntuales editables del `SceneDocument`; vacías en la demo.
+    lights: LightSlots,
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
@@ -96,6 +105,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0) * 0.18;
 
     var lit = albedo * (ambient + diffuse + fill) + vec3<f32>(spec + rim);
+
+    // Luces editables del documento: Lambert con caída cuadrática recortada al
+    // alcance. Las cuatro ranuras se recorren siempre —el bucle no depende de
+    // datos dinámicos— y una vacía aporta 0 porque su `color.w` es 0.
+    var point = vec3<f32>(0.0);
+    for (var i: i32 = 0; i < 4; i = i + 1) {
+        let reach = max(scene.lights.pos[i].w, 0.05);
+        let to_light = scene.lights.pos[i].xyz - in.world_pos;
+        let d = length(to_light);
+        let ndotp = max(dot(n, to_light / max(d, 1.0e-5)), 0.0);
+        let falloff = clamp(1.0 - d / reach, 0.0, 1.0);
+        point += scene.lights.color[i].rgb * ndotp * (falloff * falloff) *
+            scene.lights.color[i].w;
+    }
+    lit += albedo * point;
 
     // Niebla de distancia exponencial suave para acentuar profundidad espacial.
     // Su color coincide con el clear del frame, así que en present.wgsl se

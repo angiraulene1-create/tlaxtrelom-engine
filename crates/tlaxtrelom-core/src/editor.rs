@@ -15,7 +15,8 @@
 
 use crate::mesh::{push_box, push_tri, MeshVertex};
 use crate::scene::{
-    ImportedMesh, MeshPool, PrimitiveKind, SceneDocument, SceneObject, MAX_SCENE_OBJECTS,
+    ImportedMesh, MeshPool, PrimitiveKind, SceneDocument, SceneObject, MAX_SCENE_LIGHTS,
+    MAX_SCENE_OBJECTS,
 };
 use std::path::{Path, PathBuf};
 
@@ -49,8 +50,15 @@ pub fn brush_color(kind: PrimitiveKind) -> [f32; 3] {
         PrimitiveKind::Cylinder => [0.40, 0.70, 0.85],
         PrimitiveKind::Cone => [0.95, 0.75, 0.20],
         PrimitiveKind::Mesh => [0.70, 0.70, 0.75],
+        // Radiancia tibia: suficiente para iluminar a 6 m sin quemar la escena.
+        PrimitiveKind::Light => [1.30, 1.18, 0.98],
     }
 }
+
+/// Alcance por defecto de una luz nueva, en metros. Vive en `scale` del objeto,
+/// así que el gizmo de escala y el campo numérico la ajustan como cualquier otra
+/// primitiva.
+pub const DEFAULT_LIGHT_RANGE: f32 = 6.0;
 
 /// Campo de transformación que se está escribiendo a mano. La entrada numérica
 /// es absoluta: el valor tecleado reemplaza al componente, aplicado a **toda**
@@ -478,6 +486,43 @@ impl Editor {
         cand.validate()?;
         // Comprueba el presupuesto global horneando el candidato: si no cabe,
         // `bake` devuelve error accionable y el documento real no se enturbia.
+        cand.bake(&[])?;
+        self.push_undo();
+        self.doc = cand;
+        let idx = self.doc.objects.len() - 1;
+        self.selected = vec![idx];
+        self.dirty = true;
+        Ok(idx)
+    }
+
+    /// Añade una luz puntual en `at` con el alcance y la radiancia por defecto.
+    ///
+    /// Como [`Editor::add_mesh`], valida y hornea un documento **candidato**
+    /// antes de tocar el historial: si la escena ya tiene
+    /// [`MAX_SCENE_LIGHTS`] luces o el marcador no cabe en el presupuesto
+    /// `u16`, devuelve error sin dejar una edición a medias.
+    pub fn add_light(&mut self, at: [f32; 3]) -> anyhow::Result<usize> {
+        let lights = self
+            .doc
+            .objects
+            .iter()
+            .filter(|o| o.kind == PrimitiveKind::Light)
+            .count();
+        if lights >= MAX_SCENE_LIGHTS {
+            anyhow::bail!(
+                "límite de {MAX_SCENE_LIGHTS} luces: borra una con «x» antes de añadir otra"
+            );
+        }
+        let mut cand = self.doc.clone();
+        cand.objects.push(SceneObject {
+            kind: PrimitiveKind::Light,
+            position: at,
+            rotation: [0.0; 3],
+            scale: [DEFAULT_LIGHT_RANGE; 3],
+            color: brush_color(PrimitiveKind::Light),
+            mesh_index: 0,
+        });
+        cand.validate()?;
         cand.bake(&[])?;
         self.push_undo();
         self.doc = cand;
@@ -1646,5 +1691,77 @@ mod tests {
             0,
             "nada entra al pool si no hay sitio"
         );
+    }
+
+    #[test]
+    fn add_light_fills_the_selection_and_asks_for_a_rebake() {
+        let mut e = editor(2);
+        e.take_dirty();
+        let idx = e.add_light([0.0, 1.6, 6.0]).expect("primera luz");
+        assert_eq!(idx, 2, "la luz se añade al final");
+        assert_eq!(e.selected(), &[idx]);
+        assert!(e.take_dirty(), "una luz nueva hay que rehornearla");
+        let lights = e.doc().lights();
+        assert_eq!(lights.len(), 1);
+        assert_eq!(lights[0].position, [0.0, 1.6, 6.0]);
+        assert_eq!(lights[0].range, DEFAULT_LIGHT_RANGE);
+    }
+
+    #[test]
+    fn the_fifth_light_is_refused_without_touching_history() {
+        let mut e = editor(0);
+        for i in 0..MAX_SCENE_LIGHTS {
+            e.add_light([i as f32, 1.6, 6.0]).expect("dentro del techo");
+        }
+        let depth = e.undo_depth();
+        let err = e.add_light([9.0, 1.6, 6.0]).unwrap_err();
+        assert!(err.to_string().contains("luces"), "{err}");
+        assert_eq!(e.undo_depth(), depth, "un rechazo no ensucia el undo");
+        assert_eq!(e.doc().lights().len(), MAX_SCENE_LIGHTS);
+        assert_eq!(
+            e.doc().objects.len(),
+            MAX_SCENE_LIGHTS,
+            "el documento candidato no se coló en el real"
+        );
+    }
+
+    #[test]
+    fn one_undo_removes_the_light_and_reveals_it_again() {
+        let mut e = editor(1);
+        let idx = e.add_light([0.0, 1.6, 6.0]).expect("luz");
+        e.select(Some(idx));
+        e.take_dirty();
+        assert!(e.delete_selected());
+        assert!(e.doc().lights().is_empty(), "borrada también del uniform");
+        assert!(e.take_dirty(), "la eliminación hay que rehornearla");
+        assert!(e.undo());
+        assert_eq!(e.doc().lights().len(), 1);
+    }
+
+    #[test]
+    fn scaling_a_light_moves_its_reach_not_its_marker() {
+        let mut e = editor(0);
+        let idx = e.add_light([0.0, 1.6, 6.0]).expect("luz");
+        // El modo se fija antes de la foto base: lo único que debe cambiar con
+        // el arrastre es el alcance, no la geometría del puntero.
+        e.set_mode(GizmoMode::Scale);
+        let (base_v, base_i) = e.bake_preview().expect("escena con luz horneable");
+        e.select(Some(idx));
+        e.begin_stroke();
+        for _ in 0..10 {
+            // Escalar mira el eje Y del ratón: hacia arriba agranda.
+            e.stroke(0.0, -12.0, 0.0);
+        }
+        e.end_stroke();
+        let reach = e.doc().lights()[0].range;
+        assert!(
+            (reach - DEFAULT_LIGHT_RANGE).abs() > 0.01,
+            "el arrastre debió mover el alcance (sigue en {reach})"
+        );
+        // El marcador pinchable tiene arista fija y el gizmo se ancla a la
+        // posición: cambiar el alcance no mueve ni un vértice de la malla.
+        let (v, i) = e.bake_preview().expect("re-horneado");
+        assert_eq!(v, base_v, "el marcador no depende del alcance");
+        assert_eq!(i, base_i);
     }
 }

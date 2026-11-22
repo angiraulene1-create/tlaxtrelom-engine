@@ -19,6 +19,7 @@ use winit::window::Window;
 use crate::config::Config;
 use crate::dimension::{hyper_scene, hypercube, DimensionConfig};
 use crate::mesh::{create_demo_scene, create_flat_scene, MeshVertex};
+use crate::scene::{SceneLight, MAX_SCENE_LIGHTS};
 use crate::xr::{Eye, StereoFrame};
 
 /// Shader único del preview estéreo / fondo de confort.
@@ -59,6 +60,47 @@ struct Globals {
 
 const _: () = assert!(std::mem::size_of::<Globals>() == 32);
 
+/// Ranuras de luces puntuales compartidas por ambos ojos.
+///
+/// Es un bloque fijo de [`MAX_SCENE_LIGHTS`] elementos: las posiciones van con
+/// su alcance y los colores con un banderita de ocupación, así que el shader
+/// recorre el array sin necesidad de un recuento aparte. Cero en `color.w`
+/// significa «ranura vacía» y no aporta nada.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct LightSlots {
+    /// xyz = posición de la luz, w = alcance en metros.
+    pub pos: [[f32; 4]; MAX_SCENE_LIGHTS],
+    /// rgb = radiancia lineal, w = 1 si la ranura está ocupada.
+    pub color: [[f32; 4]; MAX_SCENE_LIGHTS],
+}
+
+const _: () = assert!(std::mem::size_of::<LightSlots>() == 128);
+
+/// Alcance mínimo en metros que se envía al shader: `range` viaja en `scale`,
+/// cuyo techo inferior es 0.001, y una luz de alcance submilimétrico solo
+/// produciría una división casi nula en la atenuación.
+const MIN_LIGHT_RANGE: f32 = 0.05;
+
+/// Empieza las luces del documento en las ranuras fijas del uniform.
+///
+/// Lo que pase de [`MAX_SCENE_LIGHTS`] se ignora en vez de desplazar las
+/// demás: un documento que valida ya respeta el techo, así que el exceso solo
+/// puede llegar de una carga externa.
+pub fn pack_lights(lights: &[SceneLight]) -> LightSlots {
+    let mut slots = LightSlots::default();
+    for (i, l) in lights.iter().take(MAX_SCENE_LIGHTS).enumerate() {
+        slots.pos[i] = [
+            l.position[0],
+            l.position[1],
+            l.position[2],
+            l.range.max(MIN_LIGHT_RANGE),
+        ];
+        slots.color[i] = [l.color[0], l.color[1], l.color[2], 1.0];
+    }
+    slots
+}
+
 /// Uniforms de escena 3D pasados al shader de mallas por ojo.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -75,9 +117,11 @@ pub struct SceneUniforms {
     /// x = apertura de confort [0.4, 1.0] de la sesión XR (`ComfortVignette`,
     /// vía `StereoFrame::comfort_aperture`); 1 = sin viñeta. yzw reservado.
     pub comfort: [f32; 4],
+    /// Luces editables del `SceneDocument`. Vacías en la demo procedural.
+    pub lights: LightSlots,
 }
 
-const _: () = assert!(std::mem::size_of::<SceneUniforms>() == 144);
+const _: () = assert!(std::mem::size_of::<SceneUniforms>() == 272);
 
 /// Uniforms del pase de presentación.
 #[repr(C)]
@@ -545,6 +589,9 @@ pub struct Renderer {
     upload_offset: u64,
     upload_scratch: Vec<u8>,
     uploaded_bytes: u64,
+    /// Ranuras de luces del documento actual; las fija el host con
+    /// [`Renderer::set_lights`] y `update` las vuelca en ambos ojos.
+    lights: LightSlots,
 }
 
 impl Renderer {
@@ -969,7 +1016,15 @@ impl Renderer {
             upload_offset: 0,
             upload_scratch: Vec::with_capacity(64 * 1024),
             uploaded_bytes: 0,
+            lights: LightSlots::default(),
         }
+    }
+
+    /// Fija las luces puntuales que verá el shader. Se llama una vez por
+    /// edición del documento, nunca por frame: `update` copia el bloque entero
+    /// en los uniforms de ambos ojos.
+    pub fn set_lights(&mut self, lights: &[SceneLight]) {
+        self.lights = pack_lights(lights);
     }
 
     /// Actualiza uniforms por ojo y regenera el politopo hiperdimensional.
@@ -1054,6 +1109,7 @@ impl Renderer {
                 params,
                 fog,
                 comfort,
+                lights: self.lights,
             };
             let right_scene = SceneUniforms {
                 view_proj: frame.right.view_proj,
@@ -1062,6 +1118,7 @@ impl Renderer {
                 params,
                 fog,
                 comfort,
+                lights: self.lights,
             };
             queue.write_buffer(&self.scene_buffers[0], 0, bytemuck::bytes_of(&left_scene));
             queue.write_buffer(&self.scene_buffers[1], 0, bytemuck::bytes_of(&right_scene));
@@ -1085,6 +1142,7 @@ impl Renderer {
                 params,
                 fog,
                 comfort,
+                lights: self.lights,
             };
             queue.write_buffer(&self.scene_buffers[0], 0, bytemuck::bytes_of(&mono_scene));
             queue.write_buffer(&self.scene_buffers[1], 0, bytemuck::bytes_of(&mono_scene));
@@ -1452,8 +1510,36 @@ mod tests {
 
     #[test]
     fn scene_uniforms_layout_is_stable() {
-        assert_eq!(std::mem::size_of::<SceneUniforms>(), 144);
+        assert_eq!(std::mem::size_of::<SceneUniforms>(), 272);
         assert_eq!(std::mem::align_of::<SceneUniforms>(), 4);
+        // El offset de `lights` debe coincidir con el del struct WGSL: 144 B de
+        // los campos anteriores, y `LightSlots` pide alineación de 16 en GPU.
+        assert_eq!(std::mem::offset_of!(SceneUniforms, lights), 144);
+        assert_eq!(std::mem::size_of::<LightSlots>(), 128);
+    }
+
+    #[test]
+    fn pack_lights_fills_slots_in_order_and_flags_occupation() {
+        let light = |x: f32, range: f32| SceneLight {
+            position: [x, 1.0, 2.0],
+            color: [1.2, 0.8, 0.4],
+            range,
+        };
+        let slots = pack_lights(&[light(0.0, 6.0), light(1.0, 0.001)]);
+        assert_eq!(slots.pos[0], [0.0, 1.0, 2.0, 6.0]);
+        assert_eq!(slots.color[0], [1.2, 0.8, 0.4, 1.0]);
+        // El alcance submilimétrico se eleva al mínimo útil del shader.
+        assert_eq!(slots.pos[1], [1.0, 1.0, 2.0, MIN_LIGHT_RANGE]);
+        // Las ranuras sobrantes quedan vacías: `color.w` es el banderín de uso.
+        assert_eq!(slots.color[2], [0.0; 4]);
+        assert_eq!(slots.color[3], [0.0; 4]);
+
+        // Más luces que ranuras: se ignoran las sobrantes, sin desplazar nada.
+        let many = vec![light(5.0, 6.0); MAX_SCENE_LIGHTS + 2];
+        let full = pack_lights(&many);
+        assert_eq!(full.pos[3], [5.0, 1.0, 2.0, 6.0]);
+        assert_eq!(full.color[3][3], 1.0);
+        assert_eq!(pack_lights(&[]), LightSlots::default());
     }
 
     #[test]
@@ -1524,7 +1610,77 @@ mod tests {
         );
     }
 
+    /// La luz editable hace lo que dice su nombre: aclara donde llega. Se
+    /// compara el mismo documento horneado con y sin ranura de luz ocupada, así
+    /// que la única diferencia de pixels es el termino puntual del fragment —
+    /// la `light_dir` histórica, la niebla y el tonemap son idénticos en las dos
+    /// corridas. Corre solo bajo `--ignored` porque lee pixels reales.
+    #[test]
+    #[ignore = "necesita GPU; en CI corre con el runner gráfico"]
+    fn gpu_editable_light_brightens_only_where_it_reaches() {
+        let doc = crate::scene::SceneDocument::starter();
+        let (vertices, indices) = doc.bake(&[]).expect("starter horneable");
+        let mesh = Some((vertices.as_slice(), indices.as_slice()));
+        let dark = render_offscreen_shot(1, 1.0, mesh, &[]);
+        let near = SceneLight {
+            position: [0.0, 1.6, 5.0],
+            color: [2.2, 2.0, 1.7],
+            range: 6.0,
+        };
+        let lit = render_offscreen_shot(1, 1.0, mesh, &[near]);
+
+        let luma = |p: &[f32; 3]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+        let mut brightened = 0usize;
+        for (d, l) in dark.iter().zip(&lit) {
+            let (ld, ll) = (luma(d), luma(l));
+            assert!(
+                ll >= ld - 2.0 / 255.0,
+                "la luz aclaró en vez de oscurecer: {ll:.4} < {ld:.4}"
+            );
+            if ll - ld > 0.02 {
+                brightened += 1;
+            }
+        }
+        assert!(
+            brightened > 40,
+            "luz de rango 6 m sin efecto visible: sólo {brightened} píxeles subieron"
+        );
+        let avg = |px: &[[f32; 3]]| px.iter().map(luma).sum::<f32>() / px.len() as f32;
+        assert!(
+            avg(&lit) > avg(&dark) + 0.005,
+            "luma media sin cambio: {:.4} vs {:.4}",
+            avg(&dark),
+            avg(&lit)
+        );
+
+        // Y una luz fuera del alcance de la escena no pinta nada: el recorte al
+        // rango es real, no un brillo global disfrazado.
+        let far = SceneLight {
+            position: [0.0, 1.6, 5.0],
+            color: [2.2, 2.0, 1.7],
+            range: 0.2,
+        };
+        let unreachable = render_offscreen_shot(1, 1.0, mesh, &[far]);
+        assert!(
+            avg(&unreachable) < avg(&lit),
+            "una luz de 0.2 m iluminó como una de 6 m"
+        );
+    }
+
     fn render_offscreen_frame(requested_msaa: u32, comfort_aperture: f32) -> Vec<[f32; 3]> {
+        render_offscreen_shot(requested_msaa, comfort_aperture, None, &[])
+    }
+
+    /// El mismo frame offscreen pero con la malla de escena y las luces que
+    /// pida la prueba. `mesh = None` deja la demo procedural que `Renderer::new`
+    /// hornea al nacer; los píxeles del `clear` siguen sin pasar por el
+    /// fragment, así que las comparaciones A/B píxel a píxel valen.
+    fn render_offscreen_shot(
+        requested_msaa: u32,
+        comfort_aperture: f32,
+        mesh: Option<(&[MeshVertex], &[u16])>,
+        lights: &[SceneLight],
+    ) -> Vec<[f32; 3]> {
         let size = 64u32;
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -1582,6 +1738,10 @@ mod tests {
             samples,
             depth_format,
         );
+        if let Some((vertices, indices)) = mesh {
+            renderer.replace_scene_mesh(&device, vertices, indices);
+        }
+        renderer.set_lights(lights);
         let mut frame = crate::xr::StereoFrame::mono(
             crate::xr::HeadPose {
                 position: [0.0, 1.6, 0.0],

@@ -283,7 +283,7 @@ el socket en producción (la lógica de sesiones y paquetes sí está testada).
 | GLSL / SPIR-V | glslc + spirv-val | `cargo xtask shaders` (valida; no carga en runtime) |
 | C# (.NET SDK) | Python / dotnet | `python3 dotnet/test_csharp.py` (corre vía `cargo xtask ci`; compila con `dotnet` solo si el SDK está presente) |
 | Go (Relay) | Python / go | `python3 services/tlaxtrelom-relay/test_relay.py` |
-| Python (Tools) | Python 3.11+ | `python3 -m unittest discover -s tests` (58 tests) |
+| Python (Tools) | Python 3.11+ | `python3 tests/test_<módulo>.py` uno a uno (62 tests; `unittest discover` no funciona: `tests/` no es importable) |
 | Lua (Scripting) | Lua 5.4+ | `cargo xtask lua` (= `lua script/tests/run.lua`; 14 tests) |
 | TypeScript (HIR) | Node 22.6+ | `node --test tests` (24 tests) |
 | Docs | `xtask` | `cargo xtask docs` |
