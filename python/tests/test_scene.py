@@ -14,16 +14,37 @@ from pathlib import Path
 
 from tlaxtrelom_tools.scene import (
     GOLDEN_DIGEST,
+    GOLDEN_IMPORT_DIGEST,
+    KIND_CODES,
     MAX_SCENE_OBJECTS,
+    ImportedMesh,
     SceneDocument,
     SceneError,
     SceneObject,
     f32,
     fnv1a64,
     golden_scene,
+    import_fixture_scene,
     load,
     starter_scene,
 )
+
+
+def _reseal(blob: bytearray) -> bytes:
+    """Vuelve a cerrar el pie FNV-1a tras alterar el cuerpo a mano."""
+    body = bytes(blob[: len(blob) - 8])
+    return body + struct.pack("<Q", fnv1a64(body))
+
+
+def triangle_mesh() -> ImportedMesh:
+    return ImportedMesh(
+        vertices=[
+            ((-1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0)),
+            ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0)),
+            ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0)),
+        ],
+        indices=[0, 1, 2],
+    )
 
 
 class TestFnv(unittest.TestCase):
@@ -91,6 +112,86 @@ class TestScene(unittest.TestCase):
             SceneDocument(
                 [SceneObject(kind=0, position=(0.0, 0.0, 0.0))] * (MAX_SCENE_OBJECTS + 1)
             ).to_bytes()
+
+    def test_import_fixture_matches_rust(self):
+        # Mismo digest y mismo archivo que afirma
+        # `scene::tests::golden_import_fixture_matches_python_tool`.
+        doc = import_fixture_scene()
+        self.assertEqual(doc.digest(), GOLDEN_IMPORT_DIGEST)
+        self.assertEqual(len(doc.to_bytes()), 188)
+        self.assertEqual(load(doc.to_bytes()).to_bytes(), doc.to_bytes())
+
+    def test_mesh_table_round_trip(self):
+        doc = SceneDocument(
+            objects=[
+                SceneObject(kind=0, position=(0.0, 1.0, 2.0)),
+                SceneObject(
+                    kind=KIND_CODES["mesh"],
+                    position=(3.0, 0.0, 0.0),
+                    mesh_index=0,
+                ),
+            ],
+            meshes=[triangle_mesh()],
+        )
+        blob = doc.to_bytes()
+        back = load(blob)
+        self.assertEqual(back.to_bytes(), blob)
+        self.assertEqual(len(back.meshes), 1)
+        self.assertEqual(back.meshes[0].indices, [0, 1, 2])
+        # El radio es derivable: no viaja en el archivo.
+        self.assertAlmostEqual(back.meshes[0].radius, 1.0, places=6)
+
+    def test_instance_writes_zero_mesh_index_for_primitives(self):
+        # Un `cube` con mesh_index sucio no puede colarse en el archivo.
+        doc = SceneDocument([SceneObject(kind=0, position=(0.0, 0.0, 0.0), mesh_index=7)])
+        blob = doc.to_bytes()
+        self.assertEqual(blob[9:11], b"\x00\x00")
+        self.assertEqual(load(blob).objects[0].mesh_index, 0)
+
+    def test_rejects_mesh_without_pool(self):
+        doc = SceneDocument([SceneObject(kind=KIND_CODES["mesh"], position=(0.0, 0.0, 0.0))])
+        with self.assertRaisesRegex(SceneError, "fuera del pool"):
+            doc.to_bytes()
+
+    def test_rejects_empty_or_unindexed_mesh(self):
+        with self.assertRaisesRegex(SceneError, "vacía"):
+            ImportedMesh(vertices=[], indices=[]).validate()
+        bad = ImportedMesh(vertices=triangle_mesh().vertices, indices=[0, 1])
+        with self.assertRaisesRegex(SceneError, "triángulos"):
+            bad.validate()
+        out_of_range = ImportedMesh(vertices=triangle_mesh().vertices, indices=[0, 1, 9])
+        with self.assertRaisesRegex(SceneError, "índice fuera de rango"):
+            out_of_range.validate()
+
+    def test_rejects_mesh_index_on_procedural_primitive(self):
+        blob = bytearray(starter_scene().to_bytes())
+        blob[9:11] = struct.pack("<H", 3)  # cube con mesh_index 3
+        with self.assertRaisesRegex(SceneError, "no importada"):
+            load(_reseal(blob))
+
+    def test_rejects_non_zero_reserved_byte(self):
+        blob = bytearray(starter_scene().to_bytes())
+        blob[8 + 3] = 0x01
+        with self.assertRaisesRegex(SceneError, "reservado"):
+            load(_reseal(blob))
+
+    def test_rejects_truncated_or_padded_mesh_table(self):
+        doc = SceneDocument(
+            objects=[SceneObject(kind=KIND_CODES["mesh"], position=(0.0, 0.0, 0.0))],
+            meshes=[triangle_mesh()],
+        )
+        blob = doc.to_bytes()
+        body, footer = blob[:-8], blob[-8:]
+        with self.assertRaisesRegex(SceneError, "truncado"):
+            load(_reseal(bytearray(body[:-4] + footer)))
+        with self.assertRaisesRegex(SceneError, "sin consumir"):
+            load(_reseal(bytearray(body + b"\x00\x00\x00\x00" + footer)))
+
+    def test_rejects_version_one(self):
+        blob = bytearray(starter_scene().to_bytes())
+        blob[4:6] = struct.pack("<H", 1)
+        with self.assertRaisesRegex(SceneError, "versión"):
+            load(bytes(blob))
 
 
 if __name__ == "__main__":

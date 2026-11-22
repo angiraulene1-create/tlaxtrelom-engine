@@ -18,17 +18,27 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 use crate::hal::hash64;
-use crate::mesh::{push_box, push_disc_xy, push_quad_xy, push_tri, MeshVertex};
+use crate::mesh::{
+    push_box, push_cone_solid, push_cylinder, push_disc_xy, push_quad_xy, push_tri, push_uv_sphere,
+    MeshVertex,
+};
 
 /// Magic `TLXS` en LE: documento de escena del editor.
 pub const TLXSC_MAGIC: u32 = 0x5358_4c54;
 /// Versión del formato. Un cambio de layout exige subir este número.
-pub const TLXSC_VERSION: u16 = 1;
+///
+/// 2 añade la tabla de mallas importadas tras los registros de objetos y usa 2
+/// de los 3 bytes reservados del registro como `mesh_index`. El registro sigue
+/// midiendo 52 B; una escena sin mallas difiere de v1 solo en este campo.
+pub const TLXSC_VERSION: u16 = 2;
 /// Tope de objetos por documento: con 16 B por objeto el archivo completo
 /// queda acotado y `bake` no puede crecer sin límite.
 pub const MAX_SCENE_OBJECTS: usize = 4096;
 
-/// Primitiva de un objeto editable.
+/// Primitiva de un objeto editable. Los cuatro primeros (`Cube`..`Pyramid`) son
+/// los históricos; `Sphere`/`Cylinder`/`Cone` amplían el pincel procedural y
+/// `Mesh` es la única variante que **no** genera geometría: apunta por
+/// [`SceneObject::mesh_index`] a una malla del pool del documento.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrimitiveKind {
@@ -36,10 +46,25 @@ pub enum PrimitiveKind {
     Quad,
     Disc,
     Pyramid,
+    Sphere,
+    Cylinder,
+    Cone,
+    /// Geometría arbitraria importada (OBJ) guardada en `SceneDocument::meshes`.
+    Mesh,
 }
 
 impl PrimitiveKind {
-    pub const ALL: [Self; 4] = [Self::Cube, Self::Quad, Self::Disc, Self::Pyramid];
+    /// Las siete primitivas procedurales ciclables con el pincel. `Mesh` queda
+    /// fuera: solo existe como objeto importado, nunca como pincel vacío.
+    pub const ALL: [Self; 7] = [
+        Self::Cube,
+        Self::Quad,
+        Self::Disc,
+        Self::Pyramid,
+        Self::Sphere,
+        Self::Cylinder,
+        Self::Cone,
+    ];
 
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -47,6 +72,10 @@ impl PrimitiveKind {
             1 => Some(Self::Quad),
             2 => Some(Self::Disc),
             3 => Some(Self::Pyramid),
+            4 => Some(Self::Sphere),
+            5 => Some(Self::Cylinder),
+            6 => Some(Self::Cone),
+            7 => Some(Self::Mesh),
             _ => None,
         }
     }
@@ -56,16 +85,24 @@ impl PrimitiveKind {
     }
 
     /// Radios base de la primitiva en espacio local (para el bounding que usa
-    /// la selección por rayo del editor).
+    /// la selección por rayo del editor). `Mesh` no tiene radio fijo: su
+    /// bounding sale del pool ([`SceneObject::bound`] lo consulta).
     fn local_radius(self) -> f32 {
         match self {
             Self::Cube => (0.75f32).sqrt(), // semidiagonal de cubo unitario
             Self::Quad => (0.5f32).sqrt(),
             Self::Disc => 0.5,
             Self::Pyramid => (1.0f32 / 3.0).sqrt() + 0.5,
+            Self::Sphere => 0.5,
+            Self::Cylinder => (0.5f32 * 0.5 + 0.25).sqrt(), // radio 0.5, alta 1
+            Self::Cone => 0.75,
+            Self::Mesh => 0.5, // sobrescrito por el radio real del pool
         }
     }
 }
+
+/// Segmentación de las primitivas curvas horneadas (equilátera, como el disco).
+pub const CURVE_SEGMENTS: u16 = 24;
 
 /// Segmentos del disco horneado (mismo orden que la escena 2D de demo).
 pub const DISC_SEGMENTS: u16 = 24;
@@ -82,13 +119,25 @@ pub struct SceneObject {
     pub scale: [f32; 3],
     /// Color lineal por vértice (puede superar 1.0: el pipeline es HDR).
     pub color: [f32; 3],
+    /// Índice de la malla en `SceneDocument::meshes` cuando `kind == Mesh`;
+    /// ignorado (y forzado a 0 al serializar) en las primitivas procedurales.
+    /// Viaja en 2 de los 3 bytes reservados del registro, que sigue midiendo 52 B.
+    pub mesh_index: u16,
 }
 
 impl SceneObject {
-    /// Centro y radio del bounding sphere en espacio de mundo local.
-    pub fn bound(&self) -> ([f32; 3], f32) {
-        let radius = self.kind.local_radius() * self.scale_max();
-        (self.position, radius)
+    /// Centro y radio del bounding sphere en espacio de mundo local. Para
+    /// `Mesh` el radio sale del pool (`meshes`); si el índice no está (aún) en
+    /// el pool, cae al radio procedural de reserva: nunca revienta.
+    pub fn bound(&self, meshes: &MeshPool) -> ([f32; 3], f32) {
+        let local = match self.kind {
+            PrimitiveKind::Mesh => meshes
+                .get(self.mesh_index as usize)
+                .map(|m| m.radius)
+                .unwrap_or_else(|| self.kind.local_radius()),
+            _ => self.kind.local_radius(),
+        };
+        (self.position, local * self.scale_max())
     }
 
     pub fn scale_max(&self) -> f32 {
@@ -123,11 +172,144 @@ impl SceneObject {
     }
 }
 
+/// Malla arbitraria importada (OBJ) que un objeto `Mesh` instancia. Los
+/// vértices están en **espacio local** de la primitiva (origen en el centro,
+/// sin la transformación del objeto): `bake` les aplica después la posición,
+/// rotación y escala del objeto igual que a las primitivas procedurales.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedMesh {
+    /// Vértices locales (posición + normal + color base).
+    pub vertices: Vec<MeshVertex>,
+    /// Índices de triángulo dentro de `vertices`.
+    pub indices: Vec<u16>,
+    /// Radio de la bounding sphere local (máxima distancia al origen de las
+    /// posiciones): alimenta el bounding del objeto sin rehorneado por frame.
+    pub radius: f32,
+}
+
+impl ImportedMesh {
+    /// Reconstruye la malla a partir de vértices e índices, calculando el radio
+    /// local. Devuelve `None` si la geometría no es horneable (vacía, índices
+    /// fuera de rango, o más vértices de los que caben en un `u16`).
+    pub fn new(vertices: Vec<MeshVertex>, indices: Vec<u16>) -> Option<Self> {
+        let radius = mesh_radius(&vertices);
+        let mesh = Self {
+            vertices,
+            indices,
+            radius,
+        };
+        mesh.validate().ok().map(|_| mesh)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.vertices.is_empty() {
+            bail!("malla importada vacía");
+        }
+        if self.vertices.len() > usize::from(u16::MAX) {
+            bail!(
+                "malla importada de {} vértices supera el presupuesto u16 ({})",
+                self.vertices.len(),
+                u16::MAX
+            );
+        }
+        if self.indices.len() % 3 != 0 {
+            bail!(
+                "malla importada con {} índices: no son triángulos completos",
+                self.indices.len()
+            );
+        }
+        if !self.radius.is_finite() || self.radius <= 0.0 {
+            bail!("radio de malla inválido: {}", self.radius);
+        }
+        for v in &self.vertices {
+            if !v.position.iter().all(|x| x.is_finite()) || !v.normal.iter().all(|x| x.is_finite())
+            {
+                bail!("malla importada con vértice no finito");
+            }
+        }
+        let n = self.vertices.len() as u16;
+        if self.indices.iter().any(|&k| k >= n) {
+            bail!("malla importada con índice fuera de rango");
+        }
+        Ok(())
+    }
+}
+
+/// Pool de mallas importadas del documento. Los objetos `Mesh` lo referencian
+/// por índice; una malla puede ser instanciada por varios objetos.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MeshPool {
+    pub meshes: Vec<ImportedMesh>,
+}
+
+impl MeshPool {
+    pub fn get(&self, index: usize) -> Option<&ImportedMesh> {
+        self.meshes.get(index)
+    }
+
+    pub fn len(&self) -> usize {
+        self.meshes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.meshes.is_empty()
+    }
+
+    /// Devuelve el índice de una malla ya presente (misma geometría) o añade la
+    /// nueva y devuelve su índice.
+    pub fn intern(&mut self, mesh: ImportedMesh) -> u16 {
+        let dup = self
+            .meshes
+            .iter()
+            .position(|m| *m == mesh)
+            .map(|p| p as u16);
+        match dup {
+            Some(i) => i,
+            None => {
+                let i = self.meshes.len() as u16;
+                self.meshes.push(mesh);
+                i
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.meshes.len() > usize::from(u16::MAX) {
+            bail!(
+                "demasiadas mallas importadas: {} (máximo {})",
+                self.meshes.len(),
+                u16::MAX
+            );
+        }
+        for (i, m) in self.meshes.iter().enumerate() {
+            m.validate()
+                .with_context(|| format!("malla importada {i} inválida"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Radio de la bounding sphere local de unos vértices.
+fn mesh_radius(vertices: &[MeshVertex]) -> f32 {
+    vertices
+        .iter()
+        .map(|v| {
+            let [x, y, z] = v.position;
+            (x * x + y * y + z * z).sqrt()
+        })
+        .fold(0.0f32, f32::max)
+        .max(1e-3)
+}
+
 /// Documento editable completo: la unidad que manipula el editor y que el
 /// pipeline de assets cocina a páginas TLXG.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SceneDocument {
     pub objects: Vec<SceneObject>,
+    /// Mallas importadas referenciadas por los objetos de tipo `Mesh`. Vacío
+    /// en una escena de solo primitivas: entonces el archivo es idéntico byte a
+    /// byte al formato v1 salvo por el campo de versión.
+    pub meshes: MeshPool,
 }
 
 impl SceneDocument {
@@ -138,8 +320,16 @@ impl SceneDocument {
                 self.objects.len()
             );
         }
+        self.meshes.validate()?;
         for o in &self.objects {
             o.validate()?;
+            if o.kind == PrimitiveKind::Mesh && o.mesh_index as usize >= self.meshes.len() {
+                bail!(
+                    "objeto Mesh con mesh_index {} fuera del pool ({} mallas)",
+                    o.mesh_index,
+                    self.meshes.len()
+                );
+            }
         }
         Ok(())
     }
@@ -156,6 +346,7 @@ impl SceneDocument {
                     rotation: [-std::f32::consts::FRAC_PI_2, 0.0, 0.0],
                     scale: [24.0, 24.0, 1.0],
                     color: [0.05, 0.09, 0.14],
+                    mesh_index: 0,
                 },
                 SceneObject {
                     kind: PrimitiveKind::Cube,
@@ -163,6 +354,7 @@ impl SceneDocument {
                     rotation: [0.0; 3],
                     scale: [2.0, 2.0, 2.0],
                     color: [0.08, 0.65, 0.85],
+                    mesh_index: 0,
                 },
                 SceneObject {
                     kind: PrimitiveKind::Disc,
@@ -170,6 +362,7 @@ impl SceneDocument {
                     rotation: [-std::f32::consts::FRAC_PI_2, 0.0, 0.0],
                     scale: [2.4, 2.4, 1.0],
                     color: [0.95, 0.45, 0.12],
+                    mesh_index: 0,
                 },
                 SceneObject {
                     kind: PrimitiveKind::Pyramid,
@@ -177,8 +370,10 @@ impl SceneDocument {
                     rotation: [0.0; 3],
                     scale: [2.0, 2.0, 2.0],
                     color: [0.15, 0.85, 0.40],
+                    mesh_index: 0,
                 },
             ],
+            meshes: MeshPool::default(),
         }
     }
 }
@@ -239,39 +434,73 @@ impl SceneDocument {
         let mut vertices: Vec<MeshVertex> = Vec::new();
         let mut indices: Vec<u16> = Vec::new();
         for (i, o) in self.objects.iter().enumerate() {
-            let (lv, li) = local_primitive(o.kind);
-            if vertices.len() + lv.len() > usize::from(u16::MAX) {
-                bail!(
-                    "la escena supera el presupuesto de {} vértices (índices u16)",
-                    u16::MAX
-                );
-            }
-            let base = vertices.len() as u16;
             let color = if selected.contains(&i) {
                 highlight(o.color)
             } else {
                 o.color
             };
-            for v in lv {
-                vertices.push(MeshVertex::new(
-                    world_point(v.position, o),
-                    world_normal(v.normal, o),
-                    color,
-                ));
+            match o.kind {
+                PrimitiveKind::Mesh => {
+                    let m = &self.meshes.meshes[o.mesh_index as usize];
+                    bake_into(
+                        &mut vertices,
+                        &mut indices,
+                        &m.vertices,
+                        &m.indices,
+                        o,
+                        color,
+                        i,
+                    )?;
+                }
+                kind => {
+                    let (lv, li) = local_primitive(kind);
+                    bake_into(&mut vertices, &mut indices, &lv, &li, o, color, i)?;
+                }
             }
-            if li
-                .iter()
-                .any(|&k| k as usize + usize::from(base) >= vertices.len())
-            {
-                bail!("horneado interno: índice fuera de rango en objeto {i}");
-            }
-            indices.extend(li.iter().map(|k| base + k));
         }
         Ok((vertices, indices))
     }
 }
 
+/// Vuelca una geometría local (primitiva procedural o malla del pool) ya
+/// horneada dentro de `vertices`/`indices`, transformada por el objeto. Falla
+/// si el resultado rompe el presupuesto `u16` en vez de truncar la escena.
+fn bake_into(
+    vertices: &mut Vec<MeshVertex>,
+    indices: &mut Vec<u16>,
+    lv: &[MeshVertex],
+    li: &[u16],
+    o: &SceneObject,
+    color: [f32; 3],
+    obj_index: usize,
+) -> Result<()> {
+    if vertices.len() + lv.len() > usize::from(u16::MAX) {
+        bail!(
+            "la escena supera el presupuesto de {} vértices (índices u16)",
+            u16::MAX
+        );
+    }
+    let base = vertices.len() as u16;
+    for v in lv {
+        vertices.push(MeshVertex::new(
+            world_point(v.position, o),
+            world_normal(v.normal, o),
+            color,
+        ));
+    }
+    if li
+        .iter()
+        .any(|&k| k as usize + usize::from(base) >= vertices.len())
+    {
+        bail!("horneado interno: índice fuera de rango en objeto {obj_index}");
+    }
+    indices.extend(li.iter().map(|k| base + k));
+    Ok(())
+}
+
 /// Primitiva local en el espacio del objeto (centro en el origen, tamaño 1).
+/// `Mesh` no genera geometría propia: la suya vive en el pool y `bake` la toma
+/// de allí; aquí devuelve vacío por ser la rama exhaustiva del `match`.
 pub fn local_primitive(kind: PrimitiveKind) -> (Vec<MeshVertex>, Vec<u16>) {
     let mut v = Vec::new();
     let mut i = Vec::new();
@@ -291,12 +520,37 @@ pub fn local_primitive(kind: PrimitiveKind) -> (Vec<MeshVertex>, Vec<u16>) {
             push_tri(&mut v, &mut i, tip, p3, p2, white);
             push_tri(&mut v, &mut i, tip, p0, p3, white);
         }
+        PrimitiveKind::Sphere => push_uv_sphere(
+            &mut v,
+            &mut i,
+            [0.0; 3],
+            0.5,
+            CURVE_SEGMENTS,
+            CURVE_SEGMENTS,
+            white,
+        ),
+        PrimitiveKind::Cylinder => {
+            push_cylinder(&mut v, &mut i, [0.0; 3], 0.5, 1.0, CURVE_SEGMENTS, white)
+        }
+        PrimitiveKind::Cone => push_cone_solid(
+            &mut v,
+            &mut i,
+            [0.0, -0.5, 0.0],
+            0.5,
+            1.0,
+            CURVE_SEGMENTS,
+            white,
+        ),
+        PrimitiveKind::Mesh => {}
     }
     (v, i)
 }
 
-/// Bytes de un objeto en el formato TLXSC (52 B: kind u8 + 3 pad + 12 f32 LE).
+/// Bytes de un objeto en el formato TLXSC (52 B: kind u8 + mesh_index u16 +
+/// 1 reservado + 12 `f32` LE).
 const RECORD_BYTES: usize = 52;
+/// Bytes de un vértice de malla importada (9 `f32` LE: pos + normal + color).
+const MESH_VERTEX_BYTES: usize = 36;
 /// Pie de digest: FNV-1a sobre todos los bytes previos.
 const FOOTER_BYTES: usize = 8;
 
@@ -307,19 +561,63 @@ impl SceneDocument {
         hash64(&self.to_bytes(), 0)
     }
 
-    /// Serialización canónica: campos fijos, orden fijo, `f32` bit a bit.
+    /// Serialización canónica: campos fijos, orden fijo, `f32` bit a bit. Tras
+    /// los registros de objetos va la tabla de mallas (`u16` de recuento y, por
+    /// cada malla, sus vértices e índices en crudo). El radio de cada malla es
+    /// derivable, así que **no** se escribe: se recalcula en la carga y así el
+    /// archivo sigue canónico.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.objects.len() * RECORD_BYTES + 8 + FOOTER_BYTES);
+        let mesh_bytes: usize = self
+            .meshes
+            .meshes
+            .iter()
+            .map(|m| 4 + m.vertices.len() * MESH_VERTEX_BYTES + m.indices.len() * 2)
+            .sum();
+        let mut out = Vec::with_capacity(
+            8 + self.objects.len() * RECORD_BYTES + 2 + mesh_bytes + FOOTER_BYTES,
+        );
         out.extend_from_slice(&TLXSC_MAGIC.to_le_bytes());
         out.extend_from_slice(&TLXSC_VERSION.to_le_bytes());
         out.extend_from_slice(&(self.objects.len() as u16).to_le_bytes());
         for o in &self.objects {
             out.push(o.kind as u8);
-            out.extend_from_slice(&[0; 3]); // pad reservado, siempre cero
+            // mesh_index solo significa algo para `Mesh`; las primitivas
+            // procedurales lo escriben a cero para que el registro sea canónico.
+            let idx = if o.kind == PrimitiveKind::Mesh {
+                o.mesh_index
+            } else {
+                0
+            };
+            out.extend_from_slice(&idx.to_le_bytes());
+            out.push(0); // byte reservado, siempre cero
             for arr in [o.position, o.rotation, o.scale, o.color] {
                 for f in arr {
                     out.extend_from_slice(&f.to_le_bytes());
                 }
+            }
+        }
+        // Tabla de mallas.
+        out.extend_from_slice(&(self.meshes.meshes.len() as u16).to_le_bytes());
+        for m in &self.meshes.meshes {
+            out.extend_from_slice(&(m.vertices.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(m.indices.len() as u16).to_le_bytes());
+            for v in &m.vertices {
+                for f in [
+                    v.position[0],
+                    v.position[1],
+                    v.position[2],
+                    v.normal[0],
+                    v.normal[1],
+                    v.normal[2],
+                    v.color[0],
+                    v.color[1],
+                    v.color[2],
+                ] {
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            for k in &m.indices {
+                out.extend_from_slice(&k.to_le_bytes());
             }
         }
         let digest = hash64(&out, 0);
@@ -348,14 +646,14 @@ impl SceneDocument {
         if count > MAX_SCENE_OBJECTS {
             bail!("recuento de objetos imposible: {count} > {MAX_SCENE_OBJECTS}");
         }
-        let expected = 8 + count * RECORD_BYTES + FOOTER_BYTES;
-        if bytes.len() != expected {
+        let body = &bytes[..bytes.len() - FOOTER_BYTES];
+        if body.len() < 8 + count * RECORD_BYTES {
             bail!(
-                "longitud TLXSC incoherente: {} B, se esperaban {expected} B",
-                bytes.len()
+                "longitud TLXSC incoherente: {} B, cuerpo más corto que sus {} registros",
+                bytes.len(),
+                count
             );
         }
-        let body = &bytes[..bytes.len() - FOOTER_BYTES];
         let mut footer = [0u8; 8];
         footer.copy_from_slice(&bytes[body.len()..]);
         let stored = u64::from_le_bytes(footer);
@@ -365,11 +663,21 @@ impl SceneDocument {
         }
 
         let mut objects = Vec::with_capacity(count);
-        for (i, rec) in body[8..].chunks_exact(RECORD_BYTES).enumerate() {
+        for (i, rec) in body[8..8 + count * RECORD_BYTES]
+            .chunks_exact(RECORD_BYTES)
+            .enumerate()
+        {
             let kind = PrimitiveKind::from_u8(rec[0])
                 .with_context(|| format!("objeto {i}: primitiva inválida {}", rec[0]))?;
-            if rec[1..4] != [0; 3] {
-                bail!("objeto {i}: bytes reservados distintos de cero (archivo no canónico)");
+            let mesh_index = u16::from_le_bytes([rec[1], rec[2]]);
+            if rec[3] != 0 {
+                bail!("objeto {i}: byte reservado distinto de cero (archivo no canónico)");
+            }
+            if kind != PrimitiveKind::Mesh && mesh_index != 0 {
+                bail!(
+                    "objeto {i}: mesh_index {mesh_index} en primitiva {:?} no importada",
+                    kind
+                );
             }
             let mut floats = [0.0f32; 12];
             for (slot, chunk) in floats.iter_mut().zip(rec[4..].chunks_exact(4)) {
@@ -383,12 +691,77 @@ impl SceneDocument {
                 rotation: [floats[3], floats[4], floats[5]],
                 scale: [floats[6], floats[7], floats[8]],
                 color: [floats[9], floats[10], floats[11]],
+                mesh_index,
             };
             o.validate()
                 .with_context(|| format!("objeto {i} fuera de rango"))?;
             objects.push(o);
         }
-        Ok(Self { objects })
+
+        // Tabla de mallas: recuento u16 y luego cada malla. El cursor debe
+        // acabar clavado en el final del cuerpo, o la longitud es incoherente.
+        let mut cur = 8 + count * RECORD_BYTES;
+        if cur + 2 > body.len() {
+            bail!("TLXSC truncado: falta la tabla de mallas");
+        }
+        let mesh_count = u16::from_le_bytes([body[cur], body[cur + 1]]) as usize;
+        cur += 2;
+        let mut meshes = Vec::with_capacity(mesh_count.min(1024));
+        for mi in 0..mesh_count {
+            if cur + 4 > body.len() {
+                bail!("TLXSC truncado en la cabecera de la malla {mi}");
+            }
+            let nv = u16::from_le_bytes([body[cur], body[cur + 1]]) as usize;
+            let ni = u16::from_le_bytes([body[cur + 2], body[cur + 3]]) as usize;
+            cur += 4;
+            let vbytes = nv * MESH_VERTEX_BYTES;
+            let ibytes = ni * 2;
+            if cur + vbytes + ibytes > body.len() {
+                bail!("TLXSC truncado en la malla {mi}");
+            }
+            let mut vertices = Vec::with_capacity(nv);
+            for rec in body[cur..cur + vbytes].chunks_exact(MESH_VERTEX_BYTES) {
+                let mut f = [0.0f32; 9];
+                for (slot, chunk) in f.iter_mut().zip(rec.chunks_exact(4)) {
+                    let mut raw = [0u8; 4];
+                    raw.copy_from_slice(chunk);
+                    *slot = f32::from_le_bytes(raw);
+                }
+                vertices.push(MeshVertex::new(
+                    [f[0], f[1], f[2]],
+                    [f[3], f[4], f[5]],
+                    [f[6], f[7], f[8]],
+                ));
+            }
+            cur += vbytes;
+            let mut indices = Vec::with_capacity(ni);
+            for chunk in body[cur..cur + ibytes].chunks_exact(2) {
+                indices.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            cur += ibytes;
+            let mesh = ImportedMesh {
+                radius: mesh_radius(&vertices),
+                vertices,
+                indices,
+            };
+            mesh.validate()
+                .with_context(|| format!("malla importada {mi} inválida"))?;
+            meshes.push(mesh);
+        }
+        if cur != body.len() {
+            bail!(
+                "longitud TLXSC incoherente: {} B de mallas sin consumir",
+                body.len() - cur
+            );
+        }
+        let doc = Self {
+            objects,
+            meshes: MeshPool { meshes },
+        };
+        // Revalida el grafo completo: todo `Mesh` apunta a una malla existente.
+        doc.validate()
+            .context("escena TLXSC con referencias de malla inconsistentes")?;
+        Ok(doc)
     }
 
     pub fn save_file(&self, path: &Path) -> Result<()> {
@@ -418,8 +791,10 @@ mod tests {
                     rotation: [0.1 * i as f32, 0.0, 0.0],
                     scale: [1.0, 1.5, 1.0],
                     color: [0.2, 0.6, 0.9],
+                    mesh_index: 0,
                 })
                 .collect(),
+            meshes: MeshPool::default(),
         }
     }
 
@@ -429,7 +804,7 @@ mod tests {
         s.validate().expect("starter válida");
         // Mismo digest que `tlaxtrelom_tools.scene.starter_scene()`: si un
         // literal de la starter cambia, Python o Rust fallarán primero.
-        assert_eq!(s.digest(), 0x7c74_be80_9530_47b0);
+        assert_eq!(s.digest(), 0x7370_864c_e62f_7d81);
         let (v, i) = s.bake(&[]).expect("horneable");
         assert!(v.len() < usize::from(u16::MAX));
         assert_eq!(i.len() % 3, 0);
@@ -450,7 +825,11 @@ mod tests {
     fn tlxsc_round_trip_is_byte_canonical_and_digest_stable() {
         let s = doc(7);
         let bytes = s.to_bytes();
-        assert_eq!(bytes.len(), 8 + 7 * RECORD_BYTES + FOOTER_BYTES);
+        assert_eq!(
+            bytes.len(),
+            8 + 7 * RECORD_BYTES + 2 + FOOTER_BYTES,
+            "8 de cabecera + 7 registros + 2 de recuento de mallas + pie"
+        );
         let back = SceneDocument::from_bytes(&bytes).expect("round trip");
         assert_eq!(back, s);
         assert_eq!(
@@ -521,9 +900,11 @@ mod tests {
                     rotation: [0.0; 3],
                     scale: [1.0; 3],
                     color: [0.5; 3],
+                    mesh_index: 0,
                 };
                 4096
             ],
+            meshes: MeshPool::default(),
         };
         let err = s.bake(&[]).unwrap_err();
         assert!(err.to_string().contains("presupuesto"), "{err}");
@@ -538,7 +919,9 @@ mod tests {
                 rotation: [0.0; 3],
                 scale: [1.0; 3],
                 color: [0.1, 0.2, 0.3],
+                mesh_index: 0,
             }],
+            meshes: MeshPool::default(),
         };
         let (plain, _) = s.bake(&[]).unwrap();
         let (lit, _) = s.bake(&[0]).unwrap();
@@ -564,8 +947,50 @@ mod tests {
                 rotation: [0.0; 3],
                 scale: [2.0, 2.0, 0.5],
                 color: [0.25, 0.5, 0.75],
+                mesh_index: 0,
             }],
+            meshes: MeshPool::default(),
         };
-        assert_eq!(fixture.digest(), 0xb9d5_7523_b875_da53);
+        assert_eq!(fixture.digest(), 0x1b57_c7d6_dc36_201b);
+    }
+
+    /// Segundo fixture compartido con Python: una escena con geometría
+    /// importada, para que la tabla de mallas v2 esté verificada byte a byte en
+    /// los dos parsers (`scene::GOLDEN_IMPORT_DIGEST`).
+    #[test]
+    fn golden_import_fixture_matches_python_tool() {
+        let fixture = SceneDocument {
+            objects: vec![SceneObject {
+                kind: PrimitiveKind::Mesh,
+                position: [0.0, 1.0, 2.0],
+                rotation: [0.0; 3],
+                scale: [1.0; 3],
+                color: [0.5, 0.5, 0.5],
+                mesh_index: 0,
+            }],
+            meshes: MeshPool {
+                meshes: vec![imported_triangle()],
+            },
+        };
+        assert_eq!(fixture.digest(), 0x74e3_3e63_9cab_376d);
+        // Además del hash, el parser propio ha de tragar el archivo.
+        let back = SceneDocument::from_bytes(&fixture.to_bytes()).expect("TLXSC v2 legible");
+        assert_eq!(back, fixture);
+        assert_eq!(back.meshes.get(0).map(|m| m.radius), Some(1.0));
+    }
+
+    /// Triángulo canónico del fixture de importación.
+    fn imported_triangle() -> ImportedMesh {
+        let up = [0.0, 0.0, 1.0];
+        let white = [1.0, 1.0, 1.0];
+        ImportedMesh::new(
+            vec![
+                MeshVertex::new([-1.0, 0.0, 0.0], up, white),
+                MeshVertex::new([1.0, 0.0, 0.0], up, white),
+                MeshVertex::new([0.0, 1.0, 0.0], up, white),
+            ],
+            vec![0, 1, 2],
+        )
+        .expect("triángulo horneable")
     }
 }

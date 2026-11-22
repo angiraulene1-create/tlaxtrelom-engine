@@ -21,6 +21,7 @@ pub mod hal;
 pub mod headless;
 pub mod mesh;
 pub mod metrics;
+pub mod obj;
 pub mod renderer;
 pub mod scene;
 pub mod world;

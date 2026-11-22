@@ -36,6 +36,7 @@ use tlaxtrelom_core::fulldive::{flags, FullDiveHandle};
 use tlaxtrelom_core::gate::IntentGate;
 use tlaxtrelom_core::geometry::{GeometryBridge, PageRequest, ReadyPage, View};
 use tlaxtrelom_core::metrics::{FrameMetrics, FramePacer, FrameSample};
+use tlaxtrelom_core::obj::read_obj;
 use tlaxtrelom_core::renderer::{self, Gpu, Renderer};
 use tlaxtrelom_core::scene::SceneDocument;
 use tlaxtrelom_core::world::World;
@@ -171,6 +172,28 @@ impl Engine {
                 // y «guardar como» (`m`) permite elegir nombre.
                 if let Some(path) = cfg.scene.clone() {
                     editor.set_save_path(path);
+                }
+                // `--import`: traer geometría externa antes del primer frame.
+                if let Some(obj) = cfg.import.clone() {
+                    match read_obj(&obj) {
+                        Ok(mesh) => match editor.add_mesh(mesh, [0.0, 0.5, 8.0]) {
+                            Ok(idx) => {
+                                let (v, i) = editor
+                                    .doc()
+                                    .bake(&[])
+                                    .context("la malla importada no se pudo hornear")?;
+                                renderer.replace_scene_mesh(&gpu.device, &v, &i);
+                                eprintln!(
+                                    "[tlaxtrelom] importado {} como objeto {idx}",
+                                    obj.display()
+                                );
+                            }
+                            Err(e) => eprintln!("[tlaxtrelom] importación rechazada: {e}"),
+                        },
+                        Err(e) => {
+                            eprintln!("[tlaxtrelom] no se pudo importar {}: {e}", obj.display())
+                        }
+                    }
                 }
             }
             editor
@@ -603,6 +626,8 @@ impl Engine {
                         },
                         // `m` abre «guardar como»: se escribe la ruta y Enter salva.
                         "m" => editor.begin_path_edit(),
+                        // `I` abre el mismo modal, pero la ruta es una fuente `.obj`.
+                        "i" => editor.begin_import_edit(),
                         _ => {}
                     }
                 }
@@ -634,11 +659,11 @@ impl Engine {
             .is_some_and(|editor| editor.numeric_field().is_some() || editor.path_active())
     }
 
-    /// Enter en cualquier modal: la ruta se aplica y salva (`m`); el número se
-    /// aplica a la selección (`t`).
+    /// Enter en cualquier modal: la ruta se aplica y salva (`m`) o importa (`i`);
+    /// el número se aplica a la selección (`t`).
     fn editor_modal_enter(&mut self) {
         if self.path_active() {
-            self.editor_path_commit_and_save();
+            self.editor_path_enter();
         } else {
             self.editor_numeric_commit();
         }
@@ -673,6 +698,37 @@ impl Engine {
         true
     }
 
+    /// Enter sobre el modal de ruta: si lo abrió `I` se importa la fuente, si
+    /// no la ruta es el destino de `o` y se salva en el acto.
+    fn editor_path_enter(&mut self) {
+        let importing = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.path_is_import());
+        if importing {
+            self.editor_path_import();
+        } else {
+            self.editor_path_commit_and_save();
+        }
+    }
+
+    /// Enter con el modal de importación: la ruta tecleada es un `.obj` a leer.
+    fn editor_path_import(&mut self) {
+        let path = match &mut self.editor {
+            Some(editor) => match editor.path_take() {
+                Some(path) => path,
+                None => {
+                    eprintln!("[tlaxtrelom] ruta vacía: escribe un .obj o Esc cancela");
+                    self.refresh_title();
+                    return;
+                }
+            },
+            None => return,
+        };
+        self.import_obj_at(std::path::Path::new(&path));
+        self.refresh_title();
+    }
+
     /// Aplica la ruta tecleada como nuevo destino de `o` y salva ahí en el acto.
     fn editor_path_commit_and_save(&mut self) {
         let path = match &mut self.editor {
@@ -688,6 +744,26 @@ impl Engine {
         };
         self.save_doc_to(&path);
         self.refresh_title();
+    }
+
+    /// Lee `path` como Wavefront y lo añade al documento frente al jugador. Un
+    /// OBJ roto o no horneable es un aviso: la escena y el undo quedan intactos.
+    fn import_obj_at(&mut self, path: &std::path::Path) {
+        let p = self.world.player.position;
+        let (sin_yaw, cos_yaw) = self.world.player.yaw.sin_cos();
+        let placement = [p[0] + sin_yaw * 3.0, p[1].max(1.0), p[2] + cos_yaw * 3.0];
+        let result = match &mut self.editor {
+            Some(editor) => read_obj(path).and_then(|mesh| editor.add_mesh(mesh, placement)),
+            None => return,
+        };
+        match result {
+            Ok(idx) => eprintln!(
+                "[tlaxtrelom] importado {} como objeto {idx}",
+                path.display()
+            ),
+            Err(err) => eprintln!("[tlaxtrelom] importación rechazada: {err:#}"),
+        }
+        self.sync_editor_mesh();
     }
 
     /// Enter con sesión numérica abierta: aplica el valor y rehornear.
@@ -740,6 +816,9 @@ impl Engine {
                     )
                 }
                 None => match editor.path_buffer() {
+                    Some(buf) if editor.path_is_import() => {
+                        format!("{base} · importar .obj: {buf}▏  (Enter importa · Esc cancela)")
+                    }
                     Some(buf) => {
                         format!("{base} · guardar como: {buf}▏  (Enter salva · Esc cancela)")
                     }

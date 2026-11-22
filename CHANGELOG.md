@@ -84,6 +84,37 @@ explícita y no un accidente.
   con espacios en la ruta desde los handlers de producción del binario; 170
   pruebas Rust (+5).
 
+- **Más primitivas y geometría externa (primera capa de P2):** el pincel pasa de
+  4 a **7** formas —`Sphere`, `Cylinder` y `Cone` se hornean en `mesh.rs` con la
+  segmentación equilátera de `CURVE_SEGMENTS`— y aparece `PrimitiveKind::Mesh`,
+  que instancia geometría importada. `obj.rs` es un parser Wavefront puro y sin
+  dependencias (`v`/`vn`/`f`; ignora `vt`, `mtl`, `g`, `s`, `o`; triangula en
+  abanico, deduplica vértices suaves por `(posición, normal)`, calcula normales
+  planas cuando faltan, respeta índices negativos y rechaza índices fuera de
+  rango, caras de más o coordenadas no finitas). La geometría vive en el
+  `MeshPool` del documento: `SceneObject` guarda `mesh_index`, varias instancias
+  comparten la misma malla (`intern` deduplica) y `Editor::add_mesh` **valida y
+  hornée el candidato antes de tocar el historial**, así que una importación que
+  rompa el presupuesto `u16` no deja undo fantasma ni escena a medias. Para
+  traerla: `--import <ruta.obj>` al arrancar, o `I` en el editor, que abre el
+  mismo modal de ruta pero como **fuente** (el destino de `O` no se toca; el
+  propósito del modal lo decide `Editor`, y el título de la ventana lo dice).
+  Verificado en ventana real (RADV Renoir) importando un `.obj` en 3D con MSAA 4
+  (~543 fps), 2.5d y 4d (~1128 fps), errores=0, y con archivos inexistentes o
+  basura avisando sin abortar; 186 pruebas Rust (+16) y 58 Python (+9).
+
+### Cambiado
+
+- **Formato `.tlxscene` a v2 (ruptura):** el registro de objeto pasa a llevar
+  `mesh_index` y el archivo gana una tabla de mallas (recuento `u16` y, por
+  malla, cabecera `u16×2` + vértices de 36 B + índices `u16`). `TLXSC_VERSION`
+  vale 2, así que un v1 se rechaza con «versión TLXSC no soportada» y las escenas
+  guardadas antes de este cambio hay que rehacerlas.
+  `python/tlaxtrelom_tools/scene.py` espeja el layout nuevo y los dos lados
+  comparten **dos** fixtures dorados —uno sin mallas (`0x1b57_c7d6_dc36_201b`) y
+  otro con geometría importada (`0x74e3_3e63_9cab_376d`)— para que los parsers no
+  puedan divergir en silencio.
+
 ### Corregido
 
 - `--edit --scene <ruta>` con ruta inexistente ya no aborta el arranque: el

@@ -14,7 +14,9 @@
 //! ratón, y [`Editor::redo`] rehace exactamente esa unidad.
 
 use crate::mesh::{push_box, push_tri, MeshVertex};
-use crate::scene::{PrimitiveKind, SceneDocument, SceneObject, MAX_SCENE_OBJECTS};
+use crate::scene::{
+    ImportedMesh, MeshPool, PrimitiveKind, SceneDocument, SceneObject, MAX_SCENE_OBJECTS,
+};
 use std::path::{Path, PathBuf};
 
 /// Nombre con el que el editor guarda si se lanzó sin `--scene`.
@@ -43,6 +45,10 @@ pub fn brush_color(kind: PrimitiveKind) -> [f32; 3] {
         PrimitiveKind::Quad => [0.10, 0.55, 0.90],
         PrimitiveKind::Disc => [0.95, 0.45, 0.12],
         PrimitiveKind::Pyramid => [0.15, 0.85, 0.40],
+        PrimitiveKind::Sphere => [0.85, 0.30, 0.55],
+        PrimitiveKind::Cylinder => [0.40, 0.70, 0.85],
+        PrimitiveKind::Cone => [0.95, 0.75, 0.20],
+        PrimitiveKind::Mesh => [0.70, 0.70, 0.75],
     }
 }
 
@@ -160,7 +166,7 @@ fn push_cone(
 /// Geometría del gizmo del objeto `o` en espacio de mundo, con índices desde
 /// cero. Equivale a [`gizmo_at`] en su centro y radio.
 pub fn gizmo_geometry(o: &SceneObject, mode: GizmoMode) -> (Vec<MeshVertex>, Vec<u16>) {
-    let (_, radius) = o.bound();
+    let (_, radius) = o.bound(&MeshPool::default());
     gizmo_at(o.position, radius, mode)
 }
 
@@ -259,6 +265,9 @@ pub struct Editor {
     save_path: Option<PathBuf>,
     /// Sesión de escritura de ruta abierta (buffer con el nombre tecleado).
     path_edit: Option<String>,
+    /// Si la sesión abierta la abrió `I` (fuente a importar) y no `M` (destino
+    /// de guardado). Cambia lo que hace Enter en el host.
+    path_import: bool,
     dirty: bool,
 }
 
@@ -276,6 +285,7 @@ impl Editor {
             numeric: None,
             save_path: None,
             path_edit: None,
+            path_import: false,
             dirty: false,
         }
     }
@@ -306,7 +316,7 @@ impl Editor {
         let mut radius = 0.0f32;
         for &i in &self.selected {
             let o = self.doc.objects.get(i)?;
-            let (oc, or) = o.bound();
+            let (oc, or) = o.bound(&self.doc.meshes);
             for (c, v) in c.iter_mut().zip(oc) {
                 *c += v;
             }
@@ -437,10 +447,44 @@ impl Editor {
             rotation: [0.0; 3],
             scale: [1.0; 3],
             color: brush_color(self.brush),
+            mesh_index: 0,
         });
         self.selected = vec![idx];
         self.dirty = true;
         idx
+    }
+
+    /// Importa una malla (OBJ ya parseado) como objeto `Mesh` en `at`. Es la
+    /// unidad editable/persistente de la geometría externa: la malla entra al
+    /// pool del documento (deduplicada) y el objeto la referencia.
+    ///
+    /// Falla **antes** de tocar el historial si el documento resultante no
+    /// valida o si hornearla rompería el presupuesto `u16` de vértices: nunca
+    /// queda una importación a medias ni un undo fantasma.
+    pub fn add_mesh(&mut self, mesh: ImportedMesh, at: [f32; 3]) -> anyhow::Result<usize> {
+        if self.doc.objects.len() >= MAX_SCENE_OBJECTS {
+            anyhow::bail!("límite de {MAX_SCENE_OBJECTS} objetos: borra algo antes de importar");
+        }
+        let mut cand = self.doc.clone();
+        let mesh_index = cand.meshes.intern(mesh);
+        cand.objects.push(SceneObject {
+            kind: PrimitiveKind::Mesh,
+            position: at,
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            color: brush_color(PrimitiveKind::Mesh),
+            mesh_index,
+        });
+        cand.validate()?;
+        // Comprueba el presupuesto global horneando el candidato: si no cabe,
+        // `bake` devuelve error accionable y el documento real no se enturbia.
+        cand.bake(&[])?;
+        self.push_undo();
+        self.doc = cand;
+        let idx = self.doc.objects.len() - 1;
+        self.selected = vec![idx];
+        self.dirty = true;
+        Ok(idx)
     }
 
     /// Borra toda la selección de una: **una** entrada de undo recupera el
@@ -656,7 +700,34 @@ impl Editor {
     /// sesión numérica abierta: los dos modales no conviven.
     pub fn begin_path_edit(&mut self) {
         self.numeric = None;
+        self.path_import = false;
         self.path_edit = Some(self.effective_save_path().display().to_string());
+    }
+
+    /// Abre la escritura de ruta para **importar**: búfer vacío (una fuente, no
+    /// un destino) y cancela cualquier sesión numérica.
+    pub fn begin_import_edit(&mut self) {
+        self.numeric = None;
+        self.path_import = true;
+        self.path_edit = Some(String::new());
+    }
+
+    /// Para qué es la ruta que se está tecleando: `m` (destino) o `I` (fuente).
+    pub fn path_is_import(&self) -> bool {
+        self.path_active() && self.path_import
+    }
+
+    /// Lee y cierra el texto de ruta tecleado **sin** tocar el destino de
+    /// guardado: para importar la ruta es una fuente. Vacío = sesión abierta.
+    pub fn path_take(&mut self) -> Option<String> {
+        let trimmed = self.path_edit.as_deref().map(str::trim).unwrap_or("");
+        if trimmed.is_empty() {
+            return None;
+        }
+        let out = trimmed.to_string();
+        self.path_edit = None;
+        self.path_import = false;
+        Some(out)
     }
 
     pub fn path_active(&self) -> bool {
@@ -692,6 +763,7 @@ impl Editor {
     /// Cancela la escritura de ruta sin tocar el destino.
     pub fn path_cancel(&mut self) {
         self.path_edit = None;
+        self.path_import = false;
     }
 
     /// Fija la ruta al texto tecleado (recortado de espacios) y cierra la
@@ -705,6 +777,7 @@ impl Editor {
         let path = PathBuf::from(trimmed);
         self.save_path = Some(path.clone());
         self.path_edit = None;
+        self.path_import = false;
         Some(path)
     }
 
@@ -807,7 +880,7 @@ impl Editor {
         let d = [dir[0] / dlen, dir[1] / dlen, dir[2] / dlen];
         let mut best: Option<(usize, f32)> = None;
         for (i, o) in self.doc.objects.iter().enumerate() {
-            let (c, r) = o.bound();
+            let (c, r) = o.bound(&self.doc.meshes);
             let f = [c[0] - origin[0], c[1] - origin[1], c[2] - origin[2]];
             let tca = f[0] * d[0] + f[1] * d[1] + f[2] * d[2];
             let d2 = f[0] * f[0] + f[1] * f[1] + f[2] * f[2] - tca * tca;
@@ -846,7 +919,43 @@ mod tests {
             rotation: [0.0; 3],
             scale: [1.0; 3],
             color: [0.5; 3],
+            mesh_index: 0,
         }
+    }
+
+    fn tiny_cube() -> ImportedMesh {
+        crate::obj::parse_obj(
+            "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\
+             \nf 1 2 3\nf 1 3 4\nf 5 6 7\nf 5 7 8\n",
+        )
+        .expect("cubo mínimo parseable")
+    }
+
+    #[test]
+    fn import_adds_a_mesh_object_and_undo_removes_it() {
+        let mut e = editor(2);
+        let before = e.doc().objects.len();
+        let idx = e.add_mesh(tiny_cube(), [0.0, 0.5, 6.0]).expect("importa");
+        assert_eq!(e.doc().objects.len(), before + 1);
+        assert_eq!(e.doc().objects[idx].kind, PrimitiveKind::Mesh);
+        assert_eq!(e.selected().to_vec(), vec![idx]);
+        // El pool ganó exactamente una malla y el objeto le apunta.
+        assert_eq!(e.doc().meshes.len(), 1);
+        assert_eq!(e.doc().objects[idx].mesh_index, 0);
+        // Deshacer quita el objeto y revierte el pool.
+        assert!(e.undo());
+        assert_eq!(e.doc().objects.len(), before);
+        assert_eq!(e.doc().meshes.len(), 0);
+    }
+
+    #[test]
+    fn importing_the_same_mesh_twice_dedups_the_pool() {
+        let mut e = editor(0);
+        let a = e.add_mesh(tiny_cube(), [0.0, 0.0, 0.0]).unwrap();
+        let b = e.add_mesh(tiny_cube(), [2.0, 0.0, 0.0]).unwrap();
+        assert_ne!(a, b, "dos objetos distintos");
+        assert_eq!(e.doc().objects[a].mesh_index, e.doc().objects[b].mesh_index);
+        assert_eq!(e.doc().meshes.len(), 1, "una sola malla en el pool");
     }
 
     fn editor(objects: usize) -> Editor {
@@ -854,6 +963,7 @@ mod tests {
             objects: (0..objects)
                 .map(|i| box_at([0.0, 0.5, 5.0 + i as f32 * 5.0]))
                 .collect(),
+            ..Default::default()
         };
         Editor::new(doc)
     }
@@ -925,6 +1035,7 @@ mod tests {
     fn a_stroke_that_would_break_invariants_is_reverted() {
         let mut e = Editor::new(SceneDocument {
             objects: vec![box_at([99_999.0, 0.0, 0.0])],
+            meshes: MeshPool::default(),
         });
         e.select(Some(0));
         let before = e.doc().digest();
@@ -1071,6 +1182,7 @@ mod tests {
         // ya no — la escena debe hornearse sola, nunca truncada.
         let doc = SceneDocument {
             objects: (0..2730).map(|_| box_at([0.0, 0.5, 5.0])).collect(),
+            meshes: MeshPool::default(),
         };
         let mut e = Editor::new(doc);
         e.select(Some(0));
@@ -1483,5 +1595,56 @@ mod tests {
         e.begin_path_edit();
         assert!(e.numeric_field().is_none(), "los dos modales no conviven");
         assert!(e.path_active());
+    }
+
+    #[test]
+    fn import_modal_is_a_source_never_a_save_destination() {
+        let mut e = editor(1);
+        e.set_save_path(PathBuf::from("destino.tlxscene"));
+        e.begin_import_edit();
+        // Búfer vacío: una fuente no se prellena con el destino de guardado.
+        assert_eq!(e.path_buffer(), Some(""));
+        assert!(e.path_is_import());
+        // Enter sin ruta: la sesión sigue abierta para corregir.
+        assert_eq!(e.path_take(), None);
+        assert!(e.path_active());
+        for ch in "/tmp/pez.obj".chars() {
+            assert!(e.path_input(ch));
+        }
+        assert_eq!(e.path_take().as_deref(), Some("/tmp/pez.obj"));
+        assert!(!e.path_active());
+        assert_eq!(e.save_path(), Some(Path::new("destino.tlxscene")));
+        assert!(!e.path_is_import());
+    }
+
+    #[test]
+    fn save_and_import_modals_do_not_impersonate_each_other() {
+        let mut e = editor(1);
+        e.begin_path_edit();
+        assert!(!e.path_is_import(), "m abre un destino");
+        e.begin_import_edit();
+        assert!(e.path_is_import(), "I reabre como fuente");
+        e.path_cancel();
+        assert!(!e.path_active());
+        // Sin sesión no hay propósito que consultar.
+        assert!(!e.path_is_import());
+        e.begin_path_edit();
+        e.path_commit().expect("ruta por defecto aplicada");
+        assert!(!e.path_is_import());
+    }
+
+    #[test]
+    fn import_respects_the_object_limit() {
+        let mut e = editor(0);
+        for _ in 0..MAX_SCENE_OBJECTS {
+            e.add_brush([0.0, 0.0, 0.0]);
+        }
+        let err = e.add_mesh(tiny_cube(), [0.0, 0.0, 0.0]).unwrap_err();
+        assert!(err.to_string().contains("límite"), "{err}");
+        assert_eq!(
+            e.doc().meshes.len(),
+            0,
+            "nada entra al pool si no hay sitio"
+        );
     }
 }

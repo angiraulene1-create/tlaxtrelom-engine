@@ -11,7 +11,7 @@ use bytemuck::{Pod, Zeroable};
 
 /// Vértice estándar para mallas con normales y color por vértice.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct MeshVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
@@ -306,6 +306,169 @@ pub fn create_demo_scene() -> (Vec<MeshVertex>, Vec<u16>) {
     ); // Eje +Z (Azul / Frente)
 
     (vertices, indices)
+}
+
+/// Esfera UV (latitud/longitud) centrada en `center`. Normales radiales:
+/// unitarias por construcción, sin depender del winding (el pipeline no culla).
+pub fn push_uv_sphere(
+    vertices: &mut Vec<MeshVertex>,
+    indices: &mut Vec<u16>,
+    center: [f32; 3],
+    radius: f32,
+    stacks: u16,
+    slices: u16,
+    color: [f32; 3],
+) {
+    let stacks = stacks.max(2);
+    let slices = slices.max(3);
+    let row = u32::from(slices) + 1;
+    if (u32::from(stacks) + 1) * row > u32::from(u16::MAX) {
+        return; // no cabe en los índices u16: mejor omitir que corromper
+    }
+    for i in 0..=stacks {
+        let phi = std::f32::consts::PI * (i as f32 / stacks as f32);
+        let (sp, cp) = phi.sin_cos();
+        for j in 0..=slices {
+            let theta = std::f32::consts::TAU * (j as f32 / slices as f32);
+            let (st, ct) = theta.sin_cos();
+            let n = [sp * ct, cp, sp * st];
+            vertices.push(MeshVertex::new(
+                [
+                    center[0] + radius * n[0],
+                    center[1] + radius * n[1],
+                    center[2] + radius * n[2],
+                ],
+                n,
+                color,
+            ));
+        }
+    }
+    for i in 0..stacks {
+        for j in 0..slices {
+            let a = u16::try_from(u32::from(i) * row + u32::from(j)).unwrap_or(0);
+            let b = a + 1;
+            let c = u16::try_from(a as u32 + row).unwrap_or(0);
+            let d = c + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+}
+
+/// Cilindro a lo largo de +Y centrado en `center`, con tapa en cada extremo.
+/// Normales: radiales en el manto, ±Y en las tapas.
+pub fn push_cylinder(
+    vertices: &mut Vec<MeshVertex>,
+    indices: &mut Vec<u16>,
+    center: [f32; 3],
+    radius: f32,
+    height: f32,
+    segments: u16,
+    color: [f32; 3],
+) {
+    let segments = segments.max(3);
+    let half = height * 0.5;
+    // Manto: dos vértices por paso (base y cima) con normal radial.
+    let mantle_base = u16::try_from(vertices.len()).unwrap_or(u16::MAX);
+    if u32::from(segments) * 2 > u32::from(u16::MAX) - u32::from(mantle_base) {
+        return;
+    }
+    for i in 0..segments {
+        let a = std::f32::consts::TAU * (i as f32 / segments as f32);
+        let (sa, ca) = a.sin_cos();
+        for y in [-half, half] {
+            vertices.push(MeshVertex::new(
+                [
+                    center[0] + radius * ca,
+                    center[1] + y,
+                    center[2] + radius * sa,
+                ],
+                [ca, 0.0, sa],
+                color,
+            ));
+        }
+    }
+    for i in 0..segments {
+        let b = mantle_base + i * 2;
+        let (v0, v1, v2, v3) = (b, b + 1, b + 2, b + 3);
+        // Cierre del anillo en el último paso.
+        let (v2, v3) = if i + 1 == segments {
+            (mantle_base, mantle_base + 1)
+        } else {
+            (v2, v3)
+        };
+        indices.extend_from_slice(&[v0, v2, v1, v1, v2, v3]);
+    }
+    // Tapas en abanico desde el centro.
+    for (y, ny) in [(-half, -1.0f32), (half, 1.0)] {
+        let cap = u16::try_from(vertices.len()).unwrap_or(u16::MAX);
+        vertices.push(MeshVertex::new(
+            [center[0], center[1] + y, center[2]],
+            [0.0, ny, 0.0],
+            color,
+        ));
+        let ring = u16::try_from(vertices.len()).unwrap_or(u16::MAX);
+        for i in 0..segments {
+            let a = std::f32::consts::TAU * (i as f32 / segments as f32);
+            let (sa, ca) = a.sin_cos();
+            vertices.push(MeshVertex::new(
+                [
+                    center[0] + radius * ca,
+                    center[1] + y,
+                    center[2] + radius * sa,
+                ],
+                [0.0, ny, 0.0],
+                color,
+            ));
+        }
+        for i in 0..segments {
+            let (n0, n1) = (ring + i, ring + (i + 1) % segments);
+            if ny > 0.0 {
+                indices.extend_from_slice(&[cap, n0, n1]);
+            } else {
+                indices.extend_from_slice(&[cap, n1, n0]);
+            }
+        }
+    }
+}
+
+/// Cono con ápice en `center + [0, height, 0]` y base en `center`, lado plano.
+/// Las normales se derivan de la cara (flat), igual que [`push_tri`].
+pub fn push_cone_solid(
+    vertices: &mut Vec<MeshVertex>,
+    indices: &mut Vec<u16>,
+    center: [f32; 3],
+    radius: f32,
+    height: f32,
+    segments: u16,
+    color: [f32; 3],
+) {
+    let segments = segments.max(3);
+    let tip = [center[0], center[1] + height, center[2]];
+    // Anillo de la base.
+    let ring = u16::try_from(vertices.len()).unwrap_or(u16::MAX);
+    for i in 0..segments {
+        let a = std::f32::consts::TAU * (i as f32 / segments as f32);
+        let (sa, ca) = a.sin_cos();
+        vertices.push(MeshVertex::new(
+            [center[0] + radius * ca, center[1], center[2] + radius * sa],
+            [0.0, -1.0, 0.0],
+            color,
+        ));
+    }
+    // Manto: un triángulo por paso, normal de cara vía push_tri.
+    for i in 0..segments {
+        let p0 = vertices[ring as usize + i as usize].position;
+        let p1 = vertices[ring as usize + ((i + 1) % segments) as usize].position;
+        push_tri(vertices, indices, tip, p1, p0, color);
+    }
+    // Tapa de la base (abanico, normal −Y).
+    let cap = u16::try_from(vertices.len()).unwrap_or(u16::MAX);
+    vertices.push(MeshVertex::new(center, [0.0, -1.0, 0.0], color));
+    for i in 0..segments {
+        let n0 = ring + i;
+        let n1 = ring + (i + 1) % segments;
+        indices.extend_from_slice(&[cap, n1, n0]);
+    }
 }
 
 pub fn push_box(

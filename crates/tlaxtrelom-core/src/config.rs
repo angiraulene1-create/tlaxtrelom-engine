@@ -72,6 +72,9 @@ pub struct Config {
     /// Escena `.tlxscene` (TLXSC) cargada en lugar de la demo procedural.
     /// Solo tiene sentido con ventana: en headless no hay nada que hornear.
     pub scene: Option<PathBuf>,
+    /// `.obj` Wavefront que se importa al arrancar, como objeto editable del
+    /// documento. Solo tiene sentido junto a `--edit`.
+    pub import: Option<PathBuf>,
     /// Editor interactivo de escenas sobre la ventana (opt-in).
     pub edit: bool,
 }
@@ -95,6 +98,7 @@ impl Default for Config {
             msaa: 1,
             replay: None,
             scene: None,
+            import: None,
             edit: false,
         }
     }
@@ -187,6 +191,10 @@ impl Config {
                     cfg.scene = Some(PathBuf::from(path));
                 }
                 "--edit" => cfg.edit = true,
+                "--import" => {
+                    let path: String = parse_value(&mut it, "--import")?;
+                    cfg.import = Some(PathBuf::from(path));
+                }
                 "--json" => cfg.json = true,
                 "--secure" => {
                     cfg.fulldive.mock = false;
@@ -265,11 +273,21 @@ impl Config {
         }
         // Una escena editada necesita una ventana donde dibujarse; en headless
         // estos flags son un error de uso, no un modo silencioso.
-        if self.mode.is_headless() && (self.scene.is_some() || self.edit) {
+        if self.mode.is_headless() && (self.scene.is_some() || self.edit || self.import.is_some()) {
             bail!(
-                "--scene/--edit requieren ventana (--windowed o --stereo); \
+                "--scene/--edit/--import requieren ventana (--windowed o --stereo); \
                  en headless se valida el TLXSC con tlaxtrelom-tools scene check"
             );
+        }
+        // Importar geometría externa solo existe dentro del editor.
+        if let Some(path) = &self.import {
+            if !self.edit {
+                bail!(
+                    "--import {} requiere --edit: sin editor no hay documento \
+                     donde meter la malla",
+                    path.display()
+                );
+            }
         }
         Ok(())
     }
@@ -342,10 +360,13 @@ OPCIONES:
     --dimension-focal <f>   distancia focal N-D [0.1, 1000] (6.0)
     --msaa <n>              antialiasing 1, 2 o 4 muestras (1)
     --scene <archivo>       carga una escena .tlxscene (TLXSC) en la ventana
+    --import <archivo.obj>  importa una malla Wavefront como objeto editable
+                            (requiere --edit; también se importa en caliente con I)
     --edit                  editor de escenas (N crear, B pincel, Tab seleccionar,
                             1/2/3 mover/rotar/escalar, X borrar, Z undo, Y redo,
                             G grupo entero, C copiar, V pegar, O guardar,
                             M guardar como (escribe la ruta + Enter salva),
+                            I importar .obj (escribe la ruta + Enter),
                             T valor numérico (dígitos + Enter aplica, Esc cancela),
                             click-derecho seleccionar y arrastrar gizmo,
                             Shift+click añade/quita del grupo)
@@ -521,6 +542,21 @@ mod tests {
         // `--selftest` es headless con otro nombre.
         let err = Config::parse(args(&["--selftest", "--scene", "m.tlxscene"])).unwrap_err();
         assert!(err.to_string().contains("tlaxtrelom-tools"), "{err}");
+    }
+
+    #[test]
+    fn import_needs_a_window_and_the_editor() {
+        let ok = Config::parse(args(&["--windowed", "--edit", "--import", "pez.obj"]))
+            .expect("en el editor vale");
+        assert_eq!(ok.import.unwrap().to_str().unwrap(), "pez.obj");
+
+        // Sin `--edit` no hay documento donde meter la malla.
+        let err = Config::parse(args(&["--windowed", "--import", "pez.obj"])).unwrap_err();
+        assert!(err.to_string().contains("--edit"), "{err}");
+
+        let err =
+            Config::parse(args(&["--headless", "--edit", "--import", "pez.obj"])).unwrap_err();
+        assert!(err.to_string().contains("ventana"), "{err}");
     }
 
     #[test]
