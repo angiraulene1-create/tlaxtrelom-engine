@@ -144,12 +144,14 @@ antes se dibujaba como crates separados vive hoy como módulos de
 ```text
 crates/
   tlaxtrelom-core      # todo el runtime, en módulos:
-    #  lib.rs main.rs config.rs        arranque y flags (--dimension, --sector, --probe)
+    #  lib.rs main.rs config.rs        arranque y flags (--dimension, --sector, --probe, --screenshot)
     #  world.rs coords.rs dimension.rs simulación 120 Hz, anclaje f64+offset f32, modos dimensionales
     #  geometry.rs mesh.rs             puente FFI a la isla C++ (POD + unsafe), TLXG v2
     #  renderer.rs xr.rs hal.rs        wgpu HDR + present, OpenXR/XR, envoltura de la HAL
     #  fulldive.rs gate.rs metrics.rs  fuente neural, gate/watchdog, contadores
     #  headless.rs                     selftest sin ventana (--json)
+    #  scene.rs editor.rs              documento .tlxscene (TLXSC v2) y lógica de edición sin GPU
+    #  png.rs                          PNG RGBA8 sin dependencias: las capturas (--screenshot, F2)
   xtask                # orquestador de CI y builds (crates/xtask/src/main.rs)
 native/
   tlaxtrelom-geometry   # C++20: cluster DAG + streamer + frustum culling; GEO_ABI_VERSION = 2
@@ -352,6 +354,10 @@ y libera en el `store`; el triple buffer no asigna y tiene cotas duras.
 Estado implementado (`crates/tlaxtrelom-core/src/renderer.rs`): dos pases por
 frame —`tlaxtrelom.scene` (escena lineal al target HDR, con un draw recortado
 por ojo en estéreo) y `tlaxtrelom.present` (tonemap al swapchain).
+
+`F2` y `--screenshot` repiten ese segundo pase sobre una textura marcada
+`COPY_SRC` y leen el resultado (`Renderer::capture` + `png.rs`), así que la
+captura es lo que se ve —estéreo incluido— y no el búfer intermedio.
 
 ```text
                  ┌─────────────┐

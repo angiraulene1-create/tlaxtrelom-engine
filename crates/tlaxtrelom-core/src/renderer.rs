@@ -19,6 +19,7 @@ use winit::window::Window;
 use crate::config::Config;
 use crate::dimension::{hyper_scene, hypercube, DimensionConfig};
 use crate::mesh::{create_demo_scene, create_flat_scene, MeshVertex};
+use crate::png;
 use crate::scene::{SceneLight, MAX_SCENE_LIGHTS};
 use crate::xr::{Eye, StereoFrame};
 
@@ -164,6 +165,9 @@ pub struct Gpu {
     hdr_msaa_texture: Option<wgpu::Texture>,
     /// Formato flotante negociado para el HDR.
     pub hdr_format: wgpu::TextureFormat,
+    /// Target del tonemap para leer pantalla; nulo hasta la primera captura.
+    capture_texture: Option<wgpu::Texture>,
+    capture_view: Option<wgpu::TextureView>,
 }
 
 /// Attachment del frame offscreen HDR y del swapchain, con sus dimensiones.
@@ -184,6 +188,17 @@ pub struct SwapFrame<'a> {
     pub width: u32,
     pub height: u32,
 }
+
+/// Captura de la ventana: lo que el pase de presentación mandó al swapchain,
+/// ya codificado como PNG de 8 bits.
+pub struct Capture {
+    pub width: u32,
+    pub height: u32,
+    pub png: Vec<u8>,
+}
+
+/// Las copias textura→búfer exigen filas múltiplos de 256 bytes.
+const COPY_ROW_ALIGNMENT: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 
 impl Gpu {
     pub async fn new(window: Arc<Window>, cfg: &Config) -> Result<Self> {
@@ -322,6 +337,8 @@ impl Gpu {
             hdr_view,
             hdr_msaa_view,
             hdr_msaa_texture,
+            capture_texture: None,
+            capture_view: None,
             hdr_format,
         })
     }
@@ -353,6 +370,127 @@ impl Gpu {
             resolve: None,
             width: self.config.width,
             height: self.config.height,
+        }
+    }
+
+    /// Lee la pantalla: repite el tonemap del HDR actual sobre una textura
+    /// legible, la copia a la CPU y la codifica como PNG.
+    ///
+    /// No estorba al frame en curso —el HDR guarda justo lo que se va a
+    /// presentar y el pase de presentación solo lo lee—, así que se llama justo
+    /// antes de `present()`. Lo que sale es lo que se ve: con `--xr` los dos
+    /// ojos aparecen lado a lado, igual que en la ventana.
+    pub fn capture(&mut self, renderer: &Renderer) -> Result<Capture> {
+        let width = self.config.width;
+        let height = self.config.height;
+        let format = self.config.format;
+        let swap_red_blue = capture_channel_order(format).ok_or_else(|| {
+            anyhow::anyhow!("formato de superficie {format:?} sin volcado a PNG (solo 8 bits)")
+        })?;
+        let bytes_per_texel = format
+            .block_copy_size(Some(wgpu::TextureAspect::All))
+            .unwrap_or(0);
+        if bytes_per_texel != 4 {
+            bail!("formato {format:?} de {bytes_per_texel} B por texel: la captura necesita 4");
+        }
+        let stride = (width * 4).next_multiple_of(COPY_ROW_ALIGNMENT);
+        self.ensure_readback(format);
+        let texture = self
+            .capture_texture
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("el target de lectura no se creó"))?;
+        let view = self
+            .capture_view
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("la vista del target de lectura no se creó"))?;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tlaxtrelom.capture"),
+            });
+        renderer.draw_present(
+            &mut encoder,
+            &SwapFrame {
+                color: view,
+                resolve: None,
+                width,
+                height,
+            },
+        );
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tlaxtrelom.capture.readback"),
+            size: u64::from(stride) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        let _ = self.device.poll(wgpu::Maintain::Wait);
+        receiver
+            .recv()
+            .map_err(|_| anyhow::anyhow!("la GPU no devolvió la lectura de pantalla"))?
+            .with_context(|| "mapeo del readback de pantalla")?;
+        let png = {
+            let bytes = slice.get_mapped_range();
+            let rgba = pack_rows(
+                &bytes,
+                width as usize,
+                height as usize,
+                stride as usize,
+                swap_red_blue,
+            );
+            png::encode_rgba8(width, height, &rgba)?
+        };
+        staging.unmap();
+        Ok(Capture { width, height, png })
+    }
+
+    /// Textura legible del tamaño actual: se crea la primera vez que se pide y
+    /// se reutiliza mientras no cambien las medidas.
+    fn ensure_readback(&mut self, format: wgpu::TextureFormat) {
+        let (width, height) = (self.config.width, self.config.height);
+        let stale = match &self.capture_texture {
+            Some(texture) => texture.width() != width || texture.height() != height,
+            None => true,
+        };
+        if stale {
+            let (texture, view) = create_hdr_texture_with_usage(
+                &self.device,
+                width,
+                height,
+                format,
+                1,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            );
+            self.capture_texture = Some(texture);
+            self.capture_view = Some(view);
         }
     }
 
@@ -410,7 +548,48 @@ impl Gpu {
             self.hdr_msaa_texture = Some(t);
             self.hdr_msaa_view = Some(v);
         }
+        // La lectura de pantalla depende del tamaño: se recrea sola.
+        self.capture_texture = None;
+        self.capture_view = None;
     }
+}
+
+/// Canales de los formatos de superficie que se pueden volcar a RGBA:
+/// `Some(true)` si hay que trocar Rojo y Azul (BGRA), `Some(false)` si el orden
+/// ya cuadra y `None` para todo lo demás (flotante, 10 bits, Rgb8 sin alfa), que
+/// se rechaza antes de reservar textura alguna.
+fn capture_channel_order(format: wgpu::TextureFormat) -> Option<bool> {
+    match format {
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => Some(false),
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => Some(true),
+        _ => None,
+    }
+}
+
+/// Quita el relleno de filas del readback y devuelve RGBA8 compacto. Un
+/// readback truncado rinde una imagen corta en vez de un pánico.
+fn pack_rows(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    swap_red_blue: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(width.saturating_mul(height).saturating_mul(4));
+    for y in 0..height {
+        let start = y * stride;
+        let Some(row) = bytes.get(start..start + width * 4) else {
+            break;
+        };
+        if swap_red_blue {
+            for px in row.chunks_exact(4) {
+                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        } else {
+            out.extend_from_slice(row);
+        }
+    }
+    out
 }
 
 fn pick_depth_format(adapter: &wgpu::Adapter) -> wgpu::TextureFormat {
@@ -511,7 +690,7 @@ fn create_hdr_texture_with_usage(
     usage: wgpu::TextureUsages,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("tlaxtrelom.hdr"),
+        label: Some("tlaxtrelom.target"),
         size: wgpu::Extent3d {
             width: width.max(1),
             height: height.max(1),
@@ -1784,6 +1963,86 @@ mod tests {
         let pixels: Vec<[f32; 3]> = chunks_to_linear(&bytes, present_format);
         assert_eq!(pixels.len(), (size * size) as usize);
         pixels
+    }
+
+    #[test]
+    fn capture_accepts_only_8_bit_surface_formats() {
+        assert_eq!(
+            capture_channel_order(wgpu::TextureFormat::Rgba8Unorm),
+            Some(false)
+        );
+        assert_eq!(
+            capture_channel_order(wgpu::TextureFormat::Rgba8UnormSrgb),
+            Some(false)
+        );
+        assert_eq!(
+            capture_channel_order(wgpu::TextureFormat::Bgra8Unorm),
+            Some(true)
+        );
+        assert_eq!(
+            capture_channel_order(wgpu::TextureFormat::Bgra8UnormSrgb),
+            Some(true)
+        );
+        assert_eq!(
+            capture_channel_order(wgpu::TextureFormat::Rgba16Float),
+            None
+        );
+        assert_eq!(
+            capture_channel_order(wgpu::TextureFormat::Rgb10a2Unorm),
+            None
+        );
+    }
+
+    #[test]
+    fn pack_rows_strips_the_copy_padding_and_swaps_bgra() {
+        // Tres píxeles de 4 B son 12 B útiles; el readback rellena hasta 256 B
+        // por fila, así que la segunda empieza justo ahí.
+        let stride = 256usize;
+        let mut bytes = vec![0xEEu8; stride * 2];
+        bytes[..12].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        bytes[stride..stride + 12]
+            .copy_from_slice(&[21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]);
+
+        let rgba = pack_rows(&bytes, 3, 2, stride, false);
+        assert_eq!(rgba.len(), 24, "el relleno de fila no debe llegar al PNG");
+        assert_eq!(&rgba[..12], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(
+            &rgba[12..],
+            &[21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+        );
+
+        let swapped = pack_rows(&bytes, 3, 2, stride, true);
+        assert_eq!(&swapped[..4], &[3, 2, 1, 4]);
+        assert_eq!(&swapped[8..12], &[11, 10, 9, 12]);
+        assert_eq!(&swapped[20..24], &[31, 30, 29, 32]);
+
+        // Readback truncado: sale lo que hay, sin pánico ni fila fantasma.
+        assert_eq!(pack_rows(&bytes[..stride], 3, 2, stride, false).len(), 12);
+    }
+
+    #[test]
+    #[ignore = "necesita GPU: codifica el frame real de la demo"]
+    fn the_captured_frame_encodes_as_a_64x64_png() {
+        // Los mismos píxeles que ve `Gpu::capture` tras el readback, para
+        // comprobar que la codificación aguanta datos reales y no solo los
+        // patrones de las pruebas del codificador.
+        let pixels = render_offscreen_frame(1, 0.0);
+        // El readback de la prueba viene lineal; la superficie guarda sRGB.
+        let to_u8 = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.4) * 255.0).round() as u8;
+        let rgba: Vec<u8> = pixels
+            .iter()
+            .flat_map(|p| [to_u8(p[0]), to_u8(p[1]), to_u8(p[2]), 255])
+            .collect();
+        let png =
+            png::encode_rgba8(64, 64, &rgba).expect("el frame de la demo debe caber en un PNG");
+        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 13, 10, 26, 10]);
+        let distinct: std::collections::HashSet<_> =
+            rgba.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect();
+        assert!(
+            distinct.len() > 3,
+            "la captura saldría casi en color plano ({} tonos)",
+            distinct.len()
+        );
     }
 
     fn assert_luma_in_expected_range(pixels: &[[f32; 3]]) {

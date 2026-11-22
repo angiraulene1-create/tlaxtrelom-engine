@@ -20,6 +20,7 @@
 //! tlaxtrelom --stereo        preview estéreo side-by-side
 //! tlaxtrelom --headless      selftest determinista sin GPU
 //! tlaxtrelom --probe         enumera adaptadores wgpu
+//! tlaxtrelom --screenshot c.png  dibuja un frame, guarda el PNG y termina
 //! ```
 //!
 //! Recuperación: `SurfaceError::Lost/Outdated` reconfigura y continúa;
@@ -452,6 +453,22 @@ impl Engine {
         self.gpu.queue.submit(Some(encoder.finish()));
         frame.present();
         Ok(false)
+    }
+
+    /// Captura la ventana como PNG. El target HDR del último frame sobrevive a
+    /// `present()`, así que basta con repetir el tonemap sobre una textura
+    /// legible: la imagen es exactamente lo que se ve, estéreo incluido.
+    fn save_screenshot(&mut self, path: &std::path::Path) -> Result<()> {
+        let shot = self.gpu.capture(&self.renderer)?;
+        std::fs::write(path, &shot.png)
+            .with_context(|| format!("no se pudo escribir la captura en {path:?}"))?;
+        eprintln!(
+            "[tlaxtrelom] captura {}x{} -> {path:?} ({} KiB)",
+            shot.width,
+            shot.height,
+            shot.png.len() / 1024
+        );
+        Ok(())
     }
 
     fn emit_telemetry(&self) {
@@ -1006,6 +1023,16 @@ impl ApplicationHandler for App {
                                 engine.editor_modal_backspace();
                             }
                         }
+                        Key::Named(NamedKey::F2) => {
+                            if let Some(engine) = &mut self.engine {
+                                let frame = engine.frame_id;
+                                let path =
+                                    std::path::PathBuf::from(format!("captura-{frame:06}.png"));
+                                if let Err(err) = engine.save_screenshot(&path) {
+                                    eprintln!("[tlaxtrelom] aviso: {err:#}");
+                                }
+                            }
+                        }
                         Key::Named(NamedKey::Tab) => {
                             if let Some(engine) = &mut self.engine {
                                 if let Some(editor) = &mut engine.editor {
@@ -1130,6 +1157,18 @@ impl ApplicationHandler for App {
                         if engine.consecutive_errors >= engine.cfg.max_consecutive_errors {
                             event_loop.exit();
                         }
+                    }
+                }
+
+                // `--screenshot`: deja estabilizar dos frames (la escena y, con
+                // `--edit`, el horneado del editor) y se apaga tras escribir.
+                if let Some(path) = engine.cfg.screenshot.clone() {
+                    if engine.frame_id >= 2 {
+                        engine.cfg.screenshot = None;
+                        if let Err(err) = engine.save_screenshot(&path) {
+                            eprintln!("[tlaxtrelom] error: {err:#}");
+                        }
+                        event_loop.exit();
                     }
                 }
             }

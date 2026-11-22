@@ -77,6 +77,10 @@ pub struct Config {
     pub import: Option<PathBuf>,
     /// Editor interactivo de escenas sobre la ventana (opt-in).
     pub edit: bool,
+    /// Ruta de una captura PNG: el motor dibuja la escena, escribe la imagen y
+    /// termina. Sirve para ver el estado de una escena sin abrir la ventana a
+    /// mano, y para comparar frames entre versiones.
+    pub screenshot: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -100,6 +104,7 @@ impl Default for Config {
             scene: None,
             import: None,
             edit: false,
+            screenshot: None,
         }
     }
 }
@@ -195,6 +200,10 @@ impl Config {
                     let path: String = parse_value(&mut it, "--import")?;
                     cfg.import = Some(PathBuf::from(path));
                 }
+                "--screenshot" => {
+                    let path: String = parse_value(&mut it, "--screenshot")?;
+                    cfg.screenshot = Some(PathBuf::from(path));
+                }
                 "--json" => cfg.json = true,
                 "--secure" => {
                     cfg.fulldive.mock = false;
@@ -273,9 +282,14 @@ impl Config {
         }
         // Una escena editada necesita una ventana donde dibujarse; en headless
         // estos flags son un error de uso, no un modo silencioso.
-        if self.mode.is_headless() && (self.scene.is_some() || self.edit || self.import.is_some()) {
+        if self.mode.is_headless()
+            && (self.scene.is_some()
+                || self.edit
+                || self.import.is_some()
+                || self.screenshot.is_some())
+        {
             bail!(
-                "--scene/--edit/--import requieren ventana (--windowed o --stereo); \
+                "--scene/--edit/--import/--screenshot requieren ventana (--windowed o --stereo); \
                  en headless se valida el TLXSC con tlaxtrelom-tools scene check"
             );
         }
@@ -362,6 +376,8 @@ OPCIONES:
     --scene <archivo>       carga una escena .tlxscene (TLXSC) en la ventana
     --import <archivo.obj>  importa una malla Wavefront como objeto editable
                             (requiere --edit; también se importa en caliente con I)
+    --screenshot <png>      guarda un frame de la ventana como PNG y termina
+                            (en caliente, F2 guarda captura-<frame>.png)
     --edit                  editor de escenas (N crear, B pincel, Tab seleccionar,
                             1/2/3 mover/rotar/escalar, X borrar, Z undo, Y redo,
                             G grupo entero, C copiar, V pegar, O guardar,
@@ -369,6 +385,7 @@ OPCIONES:
                             I importar .obj (escribe la ruta + Enter),
                             L luz puntual (4 como máximo; escalarla = su alcance),
                             T valor numérico (dígitos + Enter aplica, Esc cancela),
+                            F2 captura la ventana como PNG,
                             click-derecho seleccionar y arrastrar gizmo,
                             Shift+click añade/quita del grupo)
     --fulldive              activa el complemento experimental FullDive en segundo plano (opt-in)
@@ -558,6 +575,24 @@ mod tests {
         let err =
             Config::parse(args(&["--headless", "--edit", "--import", "pez.obj"])).unwrap_err();
         assert!(err.to_string().contains("ventana"), "{err}");
+    }
+
+    /// La captura solo existe donde hay una ventana que capturar.
+    #[test]
+    fn screenshot_names_its_png_and_needs_a_window() {
+        let ok =
+            Config::parse(args(&["--screenshot", "capturas/frame.png"])).expect("en ventana vale");
+        assert_eq!(
+            ok.screenshot.unwrap().to_str().unwrap(),
+            "capturas/frame.png"
+        );
+        assert!(Config::default().screenshot.is_none());
+
+        let err = Config::parse(args(&["--selftest", "--screenshot", "f.png"])).unwrap_err();
+        assert!(err.to_string().contains("--screenshot"), "{err}");
+
+        let err = Config::parse(args(&["--screenshot"])).unwrap_err();
+        assert!(err.to_string().contains("--screenshot"), "{err}");
     }
 
     #[test]

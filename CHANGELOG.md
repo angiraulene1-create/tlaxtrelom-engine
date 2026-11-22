@@ -12,6 +12,26 @@ explícita y no un accidente.
 
 ### Añadido
 
+- **Capturas de pantalla (`--screenshot <png>`, `F2`):** al motor le faltaba
+  escribir lo que ya sabía leer. `png.rs` codifica RGBA8 como PNG válido sin
+  dependencias externas: chunks con su CRC-32, cabecera zlib y bloques Deflate
+  *stored* (RFC 1951) cerrados con Adler-32. Con filtro de fila a cero la salida
+  es determinista —misma ventana, mismos bytes—, así que el digest de una
+  captura puede servir de test de regresión visual sin GPU; el precio son
+  ~3,6 MiB por frame a 1280×720, que para mirar y comparar sobra.
+  `Gpu::capture` repite el tonemap ACES del pase de presentación sobre una
+  textura `COPY_SRC` (filas alineadas a 256 B) justo antes de `present()`, de
+  modo que el PNG es exactamente lo que se ve y no el búfer intermedio: con
+  estéreo, los dos ojos lado a lado. `--screenshot` deja estabilizar dos frames,
+  escribe y termina; `F2` en caliente guarda `captura-<frame>.png` y, si el
+  disco dice otra cosa, avisa sin cerrar la ventana. `Config::validate` rechaza
+  capturas sin ventana, y los formatos de superficie que no son 4 B por texel se
+  rechazan con mensaje en lugar de volcar basura. Verificado en GPU real (RADV
+  Renoir): la captura de la ventana se abre con `file`, un decodificador Python
+  independiente valida todos los CRC del archivo y devuelve píxeles correctos, y
+  la imagen muestra la escena completa. 208 pruebas Rust en core (6 de GPU en
+  `--ignored`), 18 en `xtask` y 62 Python; `fmt` y `clippy -D warnings` limpios.
+
 - La viñeta de confort llega por fin al frame WGSL: `XrSession::begin_frame`
   mide la velocidad angular sobre el delta de yaw desenvuelto, `ComfortVignette`
   la traduce a apertura [0.4, 1.0], y `scene3d.wgsl` la aplica en el pase de
