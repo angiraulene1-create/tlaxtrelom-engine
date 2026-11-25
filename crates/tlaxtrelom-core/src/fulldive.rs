@@ -518,9 +518,11 @@ fn pin_realtime(core: usize, priority: i32) -> RtStatus {
         // SCHED_FIFO requiere CAP_SYS_NICE; si falla, el hilo sigue en CFS y la
         // telemetría lo refleja (`rt_scheduler = false`). No es fatal.
         if priority > 0 {
-            let param = libc::sched_param {
-                sched_priority: priority,
-            };
+            // En OHOS `sched_param` tiene campos privados de reserva, así que
+            // no vale un literal de struct. `zeroed` deja esos campos a 0 y
+            // `sched_priority` se asigna después; es la forma portable.
+            let mut param: libc::sched_param = std::mem::zeroed();
+            param.sched_priority = priority;
             status.scheduler = libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) == 0;
         }
 

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
+#include <new>
 
 struct HarmonyOsContext {
     TlaxtrelomOhosSurfaceInfo info;

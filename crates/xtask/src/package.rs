@@ -673,17 +673,30 @@ fn puente_para_abi(dir: &Path, abi: &str, avisos: &mut Vec<String>) -> Option<Pa
 /// Compila la isla de HarmonyOS con el NDK de OHOS si está disponible.
 fn bridge(dir: &Path, avisos: &mut Vec<String>) -> Result<()> {
     let isla = dir.join("native/tlaxtrelom-harmonyos");
-    let clang = env::var("OHOS_NDK_HOME")
-        .ok()
-        .map(|n| Path::new(&n).join("llvm/bin/clang++"))
-        .filter(|p| p.is_file());
+    // El `clang++` genérico del NDK compila para el host. Los wrappers
+    // `<tripleta>-clang++` son los que fijan `-target ...-linux-ohos` y el
+    // sysroot; si el NDK no los trae (NDK recortado de CI) se usa el genérico
+    // como antes, para no romper el flujo best-effort existente.
+    let clang = env::var("OHOS_NDK_HOME").ok().and_then(|n| {
+        let bin = Path::new(&n).join("llvm/bin");
+        let preferido = format!("{}-clang++", triple("harmonyos"));
+        [
+            preferido.as_str(),
+            "aarch64-unknown-linux-ohos-clang++",
+            "x86_64-unknown-linux-ohos-clang++",
+            "clang++",
+        ]
+        .iter()
+        .map(|nombre| bin.join(nombre))
+        .find(|p| p.is_file())
+    });
     match clang {
         Some(compilador) => exec(
             Command::new("make")
                 .current_dir(&isla)
                 .arg("BUILD_DIR=build-ohos")
                 .arg(format!("CXX={}", compilador.display()))
-                .arg("libtlaxtrelom_harmonyos.so"),
+                .arg("build-ohos/libtlaxtrelom_harmonyos.so"),
             &format!(
                 "make -C native/tlaxtrelom-harmonyos BUILD_DIR=build-ohos ({} del NDK)",
                 compilador.display()
