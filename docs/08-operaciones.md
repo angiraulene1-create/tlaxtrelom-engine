@@ -127,6 +127,7 @@ Flags relevantes:
 | `--render-scale F` | escala por ojo (0.5–2.0) |
 | `--sector M` | alcance del sector en metros (1–1e8, defecto 10 000): mueve el `near` en 3D y fija el alcance del streamer, el `far` de la proyección y la niebla |
 | `--msaa N` | antialiasing: 1, 2 o 4 muestras (se negocia contra el target HDR) |
+| `--no-shadows` | sin proyección de la key light: ahorra el pase de depth y sus 4 MiB de mapa |
 | `--dimension MODO` | 2d, 2.5d, 3d (defecto), 3.5d, 4d, 4.5d o 5d |
 | `--dimension-blend F` | 0–1: orto↔perspectiva en 3.5d, morph 3D↔4D en 4.5d |
 | `--ticks N` | ticks del selftest/headless |

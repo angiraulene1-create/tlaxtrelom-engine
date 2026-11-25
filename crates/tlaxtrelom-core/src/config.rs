@@ -81,6 +81,9 @@ pub struct Config {
     /// termina. Sirve para ver el estado de una escena sin abrir la ventana a
     /// mano, y para comparar frames entre versiones.
     pub screenshot: Option<PathBuf>,
+    /// Proyección de la key light encendida (por defecto). Apagarla ahorra un
+    /// pase de profundidad y los 4 MiB de su mapa.
+    pub shadows: bool,
 }
 
 impl Default for Config {
@@ -105,6 +108,7 @@ impl Default for Config {
             import: None,
             edit: false,
             screenshot: None,
+            shadows: true,
         }
     }
 }
@@ -204,6 +208,7 @@ impl Config {
                     let path: String = parse_value(&mut it, "--screenshot")?;
                     cfg.screenshot = Some(PathBuf::from(path));
                 }
+                "--no-shadows" => cfg.shadows = false,
                 "--json" => cfg.json = true,
                 "--secure" => {
                     cfg.fulldive.mock = false;
@@ -373,6 +378,7 @@ OPCIONES:
     --dimension-blend <f>   mezcla orto↔persp en 3.5d o morph 3D↔4D en 4.5d [0, 1] (0.5)
     --dimension-focal <f>   distancia focal N-D [0.1, 1000] (6.0)
     --msaa <n>              antialiasing 1, 2 o 4 muestras (1)
+    --no-shadows            apaga la sombra proyectada de la key light (va encendida)
     --scene <archivo>       carga una escena .tlxscene (TLXSC) en la ventana
     --import <archivo.obj>  importa una malla Wavefront como objeto editable
                             (requiere --edit; también se importa en caliente con I)
@@ -593,6 +599,35 @@ mod tests {
 
         let err = Config::parse(args(&["--screenshot"])).unwrap_err();
         assert!(err.to_string().contains("--screenshot"), "{err}");
+    }
+
+    /// La sombra va encendida: `--no-shadows` es el único modo de apagarla y no
+    /// interfiere con ningún otro flag.
+    #[test]
+    fn shadows_se_apagan_solo_con_su_flag() {
+        assert!(Config::default().shadows);
+        assert!(Config::parse(args(&["--windowed"])).unwrap().shadows);
+        let off = Config::parse(args(&["--windowed", "--no-shadows"])).unwrap();
+        assert!(!off.shadows);
+    }
+
+    /// Ningún flag puede estar documentado sin rama en el parser: un
+    /// `--no-x` escrito en la ayuda pero olvidado en el `match` termina en
+    /// «argumento desconocido» para el usuario que siguió el texto.
+    #[test]
+    fn la_ayuda_no_promete_flags_que_el_parser_no_conoce() {
+        for nombre in HELP
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("--"))
+            .map(|line| format!("--{}", line.split([' ', ',']).next().unwrap_or_default()))
+        {
+            if let Err(err) = Config::parse(vec![nombre.clone()]) {
+                assert!(
+                    !err.to_string().contains("desconocido"),
+                    "{nombre} está en la ayuda pero no en el parser: {err}"
+                );
+            }
+        }
     }
 
     #[test]

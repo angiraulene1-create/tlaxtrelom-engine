@@ -12,6 +12,30 @@ explícita y no un accidente.
 
 ### Añadido
 
+- **Sombras proyectadas de la key light (`--no-shadows` para apagarlas):** los
+  objetos flotaban sobre la rejilla porque nada ocluía la luz direccional.
+  `shadows.rs` monta el volumen: un mapa `Depth32Float` de 1024² y un
+  ortográfico de 40 m de semilado que sigue a la cámara en **espacio local** —a
+  100 km de origen cada texel mediría decenas de metros y la sombra no existiría—
+  con la rejilla anclada al mundo (`snap_to_texel`) para que el error de
+  profundidad no tiemble entre frames (*shimmer*). `shadow.wgsl` es el pase de
+  depth: sin `fragment`, reutiliza los búferes y el layout de unión de la escena
+  cambiando solo qué matriz viaja en `view_proj`, y se dibuja UNA vez por frame
+  porque la oclusión no depende del ojo. `scene3d.wgsl` consulta el mapa con
+  PCF 3×3 y *normal offset* de dos texeles (~15,6 cm); `SceneUniforms` pasa de
+  272 a 352 B (`shadow_vp` + `shadow`) con offsets fijados por test, y el sesgo
+  del pipeline (constant 4, slope 2.0) más ese *offset* dejan el suelo sin acné.
+  Quedan fuera del pase: la escena plana del `2d`, los politopos N-D y los
+  gizmos del editor —la UI de selección no proyecta—, motivo de que
+  `Editor::bake_preview` devuelva ahora `(vértices, índices, proyectadores)` y
+  de que `Renderer::replace_scene_mesh` acepte ese cuarto argumento. Verificado
+  en GPU real (RADV Renoir): sobre la escena de arranque la sombra oscurece
+  6 029 píxeles (hasta −117) y **no aclara ninguno**; las 21 combinaciones de
+  los 7 modos `--dimension` × MSAA {1, 2, 4} salen sin errores de validación y
+  en `2d` el PNG es byte a byte el de `--no-shadows`. 218 pruebas Rust en core
+  (6 de GPU en `--ignored`), 18 en `xtask` y 62 Python; `fmt` y
+  `clippy -D warnings` limpios.
+
 - **Capturas de pantalla (`--screenshot <png>`, `F2`):** al motor le faltaba
   escribir lo que ya sabía leer. `png.rs` codifica RGBA8 como PNG válido sin
   dependencias externas: chunks con su CRC-32, cabecera zlib y bloques Deflate
@@ -163,6 +187,12 @@ explícita y no un accidente.
 
 ### Corregido
 
+- **Las capturas no eran comparables entre ejecuciones:** `--screenshot` dejaba
+  estabilizar dos frames a tiempo real y `elapsed` alimenta el `time` del
+  tonemap más la animación dimensional, así que dos runs idénticas diferían en
+  ~37 % de los píxeles (desviaciones de hasta 48). Con una captura pendiente el
+  reloj virtual avanza un paso fijo `1/--fps`, y dos ejecuciones del mismo frame
+  dan ahora el mismo SHA-256. Sin esto el A/B visual de las sombras era ruido.
 - **`I` de importación no hacía nada:** la puerta de teclas del editor filtraba
   `"1" | "2" | "3" | "b" | "n" | "x" | "z" | "y" | "g" | "c" | "v" | "t" | "m"`
   mientras el `match` interno ya tenía rama para `"i"`, de modo que el hotkey

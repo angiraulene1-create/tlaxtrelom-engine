@@ -340,8 +340,13 @@ impl Editor {
     /// La malla que ve el host: documento horneado con realce **más** el
     /// gizmo anclado a la selección. Si el presupuesto `u16` no admite el
     /// gizmo, se hornea la escena sola: mejor sin puntero que escena truncada.
-    pub fn bake_preview(&self) -> anyhow::Result<(Vec<MeshVertex>, Vec<u16>)> {
+    ///
+    /// El tercer valor es cuántos índices iniciales son geometría del
+    /// documento: el gizmo se añade detrás, y el host lo usa para dejarlo fuera
+    /// del pase de sombras (la UI de selección no proyecta).
+    pub fn bake_preview(&self) -> anyhow::Result<(Vec<MeshVertex>, Vec<u16>, usize)> {
         let (mut vertices, mut indices) = self.doc.bake(&self.selected)?;
+        let casters = indices.len();
         if let Some((gv, gi)) = self.gizmo() {
             let base = vertices.len();
             if base + gv.len() <= usize::from(u16::MAX) {
@@ -349,7 +354,7 @@ impl Editor {
                 indices.extend(gi.iter().map(|&k| (base + k as usize) as u16));
             }
         }
-        Ok((vertices, indices))
+        Ok((vertices, indices, casters))
     }
 
     /// La edición exige volver a hornear la malla. El host la limpia tras
@@ -1163,20 +1168,29 @@ mod tests {
     fn bake_preview_appends_gizmo_only_with_selection() {
         let e = editor(2);
         let plain = e.doc().bake(&[]).unwrap();
+        let (v0, i0, cast0) = e.bake_preview().unwrap();
         assert_eq!(
-            e.bake_preview().unwrap().0.len(),
+            v0.len(),
             plain.0.len(),
             "sin selección no hay nada que añadir"
         );
+        assert_eq!(cast0, i0.len(), "sin gizmo toda la malla proyecta sombra");
         let mut e = editor(2);
         e.select(Some(1));
-        let with = e.bake_preview().unwrap();
-        assert!(with.0.len() > plain.0.len(), "el gizmo entra en la malla");
-        let n = with.0.len() as u16;
+        let (v, i, casters) = e.bake_preview().unwrap();
+        assert!(v.len() > plain.0.len(), "el gizmo entra en la malla");
+        let n = v.len() as u16;
         assert!(
-            with.1.iter().all(|k| *k < n),
+            i.iter().all(|k| *k < n),
             "los índices del gizmo no se salen de la malla"
         );
+        // El pase de sombras corta justo aquí: el puntero es UI y no proyecta.
+        assert_eq!(
+            casters,
+            plain.1.len(),
+            "el gizmo debió quedar fuera del rango de proyectadores"
+        );
+        assert!(casters < i.len(), "y aun así hay gizmo en la malla");
     }
 
     #[test]
@@ -1231,8 +1245,13 @@ mod tests {
         };
         let mut e = Editor::new(doc);
         e.select(Some(0));
-        let (v, i) = e.bake_preview().unwrap();
+        let (v, i, casters) = e.bake_preview().unwrap();
         assert_eq!(v.len(), 2730 * 24);
+        assert_eq!(
+            casters,
+            i.len(),
+            "sin sitio para el gizmo la malla entera sigue proyectando"
+        );
         let maxidx = *i.iter().max().unwrap() as usize;
         assert!(maxidx < v.len());
     }
@@ -1745,7 +1764,7 @@ mod tests {
         // El modo se fija antes de la foto base: lo único que debe cambiar con
         // el arrastre es el alcance, no la geometría del puntero.
         e.set_mode(GizmoMode::Scale);
-        let (base_v, base_i) = e.bake_preview().expect("escena con luz horneable");
+        let (base_v, base_i, base_casters) = e.bake_preview().expect("escena con luz horneable");
         e.select(Some(idx));
         e.begin_stroke();
         for _ in 0..10 {
@@ -1760,8 +1779,12 @@ mod tests {
         );
         // El marcador pinchable tiene arista fija y el gizmo se ancla a la
         // posición: cambiar el alcance no mueve ni un vértice de la malla.
-        let (v, i) = e.bake_preview().expect("re-horneado");
+        let (v, i, casters) = e.bake_preview().expect("re-horneado");
         assert_eq!(v, base_v, "el marcador no depende del alcance");
         assert_eq!(i, base_i);
+        assert_eq!(
+            casters, base_casters,
+            "el rango de proyectadores tampoco depende del alcance"
+        );
     }
 }

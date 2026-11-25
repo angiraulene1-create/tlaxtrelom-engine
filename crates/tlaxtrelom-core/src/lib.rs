@@ -25,6 +25,7 @@ pub mod obj;
 pub mod png;
 pub mod renderer;
 pub mod scene;
+pub mod shadows;
 pub mod world;
 pub mod xr;
 

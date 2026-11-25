@@ -759,7 +759,7 @@ pub(crate) fn perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> [f32;
 }
 
 /// Proyección ortográfica **left-handed** con profundidad 0..1.
-fn orthographic(aspect: f32, half_height: f32, near: f32, far: f32) -> [f32; 16] {
+pub(crate) fn orthographic(aspect: f32, half_height: f32, near: f32, far: f32) -> [f32; 16] {
     let hh = half_height.max(0.1);
     let hw = hh * aspect.max(0.05);
     let d = (far - near).max(1e-6);
@@ -784,8 +784,9 @@ fn orthographic(aspect: f32, half_height: f32, near: f32, far: f32) -> [f32; 16]
 }
 
 /// Matriz de vista left-handed para una cámara que mira hacia `target`.
-/// Se usa en el modo isométrico 2.5D, donde no interesa la pose del jugador.
-fn look_at_forward(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [f32; 16] {
+/// Se usa en el modo isométrico 2.5D, donde no interesa la pose del jugador, y en
+/// el volumen de la key light sombreadora (módulo `shadows`).
+pub(crate) fn look_at_forward(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [f32; 16] {
     let forward = normalize3(sub3(target, eye));
     let mut right = normalize3(cross3(up, forward));
     if length3(right) < 1e-6 {

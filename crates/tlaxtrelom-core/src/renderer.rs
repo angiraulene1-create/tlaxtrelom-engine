@@ -21,6 +21,7 @@ use crate::dimension::{hyper_scene, hypercube, DimensionConfig};
 use crate::mesh::{create_demo_scene, create_flat_scene, MeshVertex};
 use crate::png;
 use crate::scene::{SceneLight, MAX_SCENE_LIGHTS};
+use crate::shadows::{self, ShadowLight};
 use crate::xr::{Eye, StereoFrame};
 
 /// Shader único del preview estéreo / fondo de confort.
@@ -31,6 +32,9 @@ pub const SCENE3D_WGSL: &str = include_str!("../../../shaders/scene3d.wgsl");
 
 /// Shader del pase de presentación (tonemap del HDR offscreen).
 pub const PRESENT_WGSL: &str = include_str!("../../../shaders/present.wgsl");
+
+/// Pase de sombras: la escena vista desde la key light, sin color.
+pub const SHADOW_WGSL: &str = include_str!("../../../shaders/shadow.wgsl");
 
 /// Exposición aplicada en el tonemap. Calibra el brillo del preview de
 /// demostración; los materiales reales deberían traer la suya propia.
@@ -104,7 +108,7 @@ pub fn pack_lights(lights: &[SceneLight]) -> LightSlots {
 
 /// Uniforms de escena 3D pasados al shader de mallas por ojo.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct SceneUniforms {
     pub view_proj: [f32; 16],
     pub camera_pos: [f32; 4],
@@ -120,9 +124,15 @@ pub struct SceneUniforms {
     pub comfort: [f32; 4],
     /// Luces editables del `SceneDocument`. Vacías en la demo procedural.
     pub lights: LightSlots,
+    /// View-projection del volumen de la key light (módulo `shadows`). En el
+    /// pase de escena es la matriz de la luz; en el de depth hace de cámara.
+    pub shadow_vp: [f32; 16],
+    /// x = mapa activo, y = lado de un texel en coordenadas de textura,
+    /// z = holgura por la normal en metros, w = cuánto oscurece la sombra.
+    pub shadow: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<SceneUniforms>() == 272);
+const _: () = assert!(std::mem::size_of::<SceneUniforms>() == 352);
 
 /// Uniforms del pase de presentación.
 #[repr(C)]
@@ -771,6 +781,31 @@ pub struct Renderer {
     /// Ranuras de luces del documento actual; las fija el host con
     /// [`Renderer::set_lights`] y `update` las vuelca en ambos ojos.
     lights: LightSlots,
+    /// Mapa de profundidad de la key light. Su tamaño es fijo
+    /// ([`shadows::SHADOW_MAP_TEXELS`]), así que no depende del viewport ni se
+    /// recrea al redimensionar la ventana. `shadow_texture` y `shadow_sampler`
+    /// no se leen nunca: están aquí para que el mapa y el comparador vivan
+    /// mientras el bind group los referencia.
+    #[allow(dead_code)]
+    shadow_texture: wgpu::Texture,
+    shadow_view: wgpu::TextureView,
+    #[allow(dead_code)]
+    shadow_sampler: wgpu::Sampler,
+    /// Uniform del pase de depth: el mismo struct, con la matriz de la luz en
+    /// `view_proj` en vez de la de la cámara.
+    shadow_buffer: wgpu::Buffer,
+    bind_group_shadow: wgpu::BindGroup,
+    bind_group_shadow_map: wgpu::BindGroup,
+    pipeline_shadow: wgpu::RenderPipeline,
+    /// Volumen de la luz calculado en `update`; `None` significa que este frame
+    /// no hay nada que proyectar y el pase de depth se omite.
+    shadow: Option<ShadowLight>,
+    /// Índices iniciales de la malla de escena que proyectan sombra. El editor
+    /// hornea sus gizmos al final del búfer y la UI de selección no debe
+    /// ensombrecer la escena que se está editando.
+    shadow_casters: u32,
+    /// Interruptor del host (`--no-shadows`), independiente de la geometría.
+    shadows_on: bool,
 }
 
 impl Renderer {
@@ -893,6 +928,66 @@ impl Renderer {
             }],
         });
 
+        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tlaxtrelom.shadow.map"),
+            size: wgpu::Extent3d {
+                width: shadows::SHADOW_MAP_TEXELS,
+                height: shadows::SHADOW_MAP_TEXELS,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // Comparador fijo: el PCF del shader pregunta «¿hay algo más cerca de la
+        // luz que este punto?» nueve veces, y el filtro da el borde blando.
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("tlaxtrelom.shadow.sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let bgl_shadow_map = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tlaxtrelom.shadow.bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let bind_group_shadow_map = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tlaxtrelom.shadow.map.bind"),
+            layout: &bgl_shadow_map,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        });
+
         let make_scene_buf = |label: &'static str| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -927,7 +1022,7 @@ impl Renderer {
 
         let layout_3d = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("tlaxtrelom.pipeline_3d.layout"),
-            bind_group_layouts: &[&bgl_3d],
+            bind_group_layouts: &[&bgl_3d, &bgl_shadow_map],
             push_constant_ranges: &[],
         });
 
@@ -962,7 +1057,7 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader_3d,
                 entry_point: Some("vs_main"),
-                buffers: &[vertex_layout_3d],
+                buffers: std::slice::from_ref(&vertex_layout_3d),
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -992,6 +1087,65 @@ impl Renderer {
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample,
+            multiview: None,
+            cache: None,
+        });
+
+        // ── 2c. Pipeline de depth de la key light ────────────────────────────
+        let shader_shadow = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tlaxtrelom.shadow"),
+            source: wgpu::ShaderSource::Wgsl(SHADOW_WGSL.into()),
+        });
+        let shadow_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tlaxtrelom.shadow.uniforms"),
+            size: std::mem::size_of::<SceneUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // Mismo layout de grupo 0 que la escena: solo cambia qué matriz viaja en
+        // `view_proj`, así que se puede reutilizar `bgl_3d` tal cual.
+        let bind_group_shadow = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tlaxtrelom.shadow.bind"),
+            layout: &bgl_3d,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_buffer.as_entire_binding(),
+            }],
+        });
+        let layout_shadow = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tlaxtrelom.pipeline_shadow.layout"),
+            bind_group_layouts: &[&bgl_3d],
+            push_constant_ranges: &[],
+        });
+        let pipeline_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tlaxtrelom.pipeline_shadow"),
+            layout: Some(&layout_shadow),
+            vertex: wgpu::VertexState {
+                module: &shader_shadow,
+                entry_point: Some("vs_main"),
+                buffers: &[vertex_layout_3d],
+                compilation_options: Default::default(),
+            },
+            // Sin `fragment`: este pase no escribe color, solo profundidad.
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                // El empujón bruto contra el acné; la parte fina la hace el
+                // `normal offset` del receptor en el shader de escena.
+                bias: wgpu::DepthBiasState {
+                    constant: 4,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
         });
@@ -1182,6 +1336,7 @@ impl Renderer {
             scene_vertex_buffer,
             scene_index_buffer,
             scene_index_count,
+            shadow_casters: scene_index_count,
             streamed_vertex_buffer,
             streamed_index_buffer,
             streamed_index_count: 0,
@@ -1196,6 +1351,15 @@ impl Renderer {
             upload_scratch: Vec::with_capacity(64 * 1024),
             uploaded_bytes: 0,
             lights: LightSlots::default(),
+            shadow_texture,
+            shadow_view,
+            shadow_sampler,
+            shadow_buffer,
+            bind_group_shadow,
+            bind_group_shadow_map,
+            pipeline_shadow,
+            shadow: None,
+            shadows_on: true,
         }
     }
 
@@ -1204,6 +1368,12 @@ impl Renderer {
     /// en los uniforms de ambos ojos.
     pub fn set_lights(&mut self, lights: &[SceneLight]) {
         self.lights = pack_lights(lights);
+    }
+
+    /// Activa o apaga el pase de sombras (flag `--no-shadows` del host). Apagar
+    /// no libera el mapa: cuesta 4 MiB y volver a encenderlo no debe recrearlo.
+    pub fn set_shadows(&mut self, enabled: bool) {
+        self.shadows_on = enabled;
     }
 
     /// Actualiza uniforms por ojo y regenera el politopo hiperdimensional.
@@ -1253,6 +1423,26 @@ impl Renderer {
         let left_cam = camera_for(frame.left.position);
         let right_cam = camera_for(frame.right.position);
 
+        // Volumen de la key light. Se ancla a la posición LOCAL de la cámara:
+        // el mundo puede estar a 1e8 m y allí un texel de 40 m mediría kilómetros,
+        // así que la sombra solo existe en el entorno que se ve. Se apaga en 2D
+        // (no hay geometría de mundo), con `--no-shadows` o si la luz llega loca.
+        let volume = if self.shadows_on && unlit < 0.5 {
+            // `light_dir` lleva el índice de ojo en `w`; el volumen solo usa la
+            // dirección, que `key_light` normaliza por su cuenta.
+            ShadowLight::key_light(left_cam, [light_dir[0], light_dir[1], light_dir[2]])
+        } else {
+            ShadowLight::OFF
+        };
+        self.shadow = (volume.enabled > 0.5).then_some(volume);
+        let shadow_vp = volume.view_proj;
+        let shadow_ctrl = [
+            volume.enabled,
+            volume.texel,
+            volume.normal_bias,
+            volume.strength,
+        ];
+
         if frame.stereo {
             write_globals(
                 queue,
@@ -1289,6 +1479,8 @@ impl Renderer {
                 fog,
                 comfort,
                 lights: self.lights,
+                shadow_vp,
+                shadow: shadow_ctrl,
             };
             let right_scene = SceneUniforms {
                 view_proj: frame.right.view_proj,
@@ -1298,6 +1490,8 @@ impl Renderer {
                 fog,
                 comfort,
                 lights: self.lights,
+                shadow_vp,
+                shadow: shadow_ctrl,
             };
             queue.write_buffer(&self.scene_buffers[0], 0, bytemuck::bytes_of(&left_scene));
             queue.write_buffer(&self.scene_buffers[1], 0, bytemuck::bytes_of(&right_scene));
@@ -1322,10 +1516,23 @@ impl Renderer {
                 fog,
                 comfort,
                 lights: self.lights,
+                shadow_vp,
+                shadow: shadow_ctrl,
             };
             queue.write_buffer(&self.scene_buffers[0], 0, bytemuck::bytes_of(&mono_scene));
             queue.write_buffer(&self.scene_buffers[1], 0, bytemuck::bytes_of(&mono_scene));
         }
+
+        // El pase de depth no tiene ojos: una matriz para toda la escena, y en
+        // su uniform `view_proj` es esa matriz de la luz.
+        queue.write_buffer(
+            &self.shadow_buffer,
+            0,
+            bytemuck::bytes_of(&SceneUniforms {
+                view_proj: volume.view_proj,
+                ..SceneUniforms::default()
+            }),
+        );
 
         self.update_hyper(queue, dimension);
 
@@ -1379,8 +1586,50 @@ impl Renderer {
         stereo: bool,
         flat: bool,
     ) {
+        self.draw_shadow(encoder, flat);
         self.draw_scene(encoder, hdr, stereo, flat);
         self.draw_present(encoder, swap);
+    }
+
+    /// Pase de profundidad de la key light sobre su mapa.
+    ///
+    /// Se hace UNA vez por frame y no por ojo: la oclusión no depende de dónde
+    /// mire la cámara. Projeta la malla de escena (la demo procedural o el
+    /// documento horneado por el editor) y la geometría transmitida por la isla
+    /// C++; los politopos N-D y la escena plana quedan fuera a propósito, porque
+    /// no ocupan espacio de mundo.
+    fn draw_shadow(&self, encoder: &mut wgpu::CommandEncoder, flat: bool) {
+        if self.shadow.is_none() || flat || self.shadow_casters == 0 {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("tlaxtrelom.shadow"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.shadow_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.pipeline_shadow);
+        pass.set_bind_group(0, &self.bind_group_shadow, &[]);
+        pass.set_vertex_buffer(0, self.scene_vertex_buffer.slice(..));
+        pass.set_index_buffer(self.scene_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..self.shadow_casters, 0, 0..1);
+
+        if self.streamed_index_count > 0 {
+            pass.set_vertex_buffer(0, self.streamed_vertex_buffer.slice(..));
+            pass.set_index_buffer(
+                self.streamed_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint16,
+            );
+            pass.draw_indexed(0..self.streamed_index_count, 0, 0..1);
+        }
     }
 
     /// Pase de escena: fondo + mallas en lineal al target HDR.
@@ -1459,6 +1708,7 @@ impl Renderer {
 
         pass.set_pipeline(&self.pipeline_3d);
         pass.set_bind_group(0, &self.bind_groups_3d[eye_index], &[]);
+        pass.set_bind_group(1, &self.bind_group_shadow_map, &[]);
 
         if flat {
             // Modo 2D: escena plana en NDC, sin cámara ni geometría de mundo.
@@ -1492,11 +1742,16 @@ impl Renderer {
     /// `SceneDocument` horneado por el editor). Los buffers se recrean enteros:
     /// el coste es de un upload por edición, no por frame, y evita dejar
     /// vértices viejos visibles bajo el nuevo presupuesto de índices.
+    ///
+    /// `casters` es cuántos índices iniciales proyectan sombra: el editor mete
+    /// los gizmos al final del búfer, y esa UI no debe aparecer en el mapa de
+    /// profundidad. En una malla sin gizmos es `indices.len()`.
     pub fn replace_scene_mesh(
         &mut self,
         device: &wgpu::Device,
         vertices: &[MeshVertex],
         indices: &[u16],
+        casters: usize,
     ) {
         debug_assert!(
             vertices.len() <= usize::from(u16::MAX),
@@ -1504,6 +1759,11 @@ impl Renderer {
             vertices.len()
         );
         debug_assert!(indices.iter().all(|&i| (i as usize) < vertices.len()));
+        debug_assert!(
+            casters <= indices.len(),
+            "casters {casters} por encima de la malla {}",
+            indices.len()
+        );
         self.scene_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tlaxtrelom.scene.vertices"),
             contents: bytemuck::cast_slice(vertices),
@@ -1515,6 +1775,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::INDEX,
         });
         self.scene_index_count = indices.len() as u32;
+        self.shadow_casters = casters as u32;
     }
 
     /// Sube bytes de una página de geometría al ring de staging.
@@ -1689,12 +1950,30 @@ mod tests {
 
     #[test]
     fn scene_uniforms_layout_is_stable() {
-        assert_eq!(std::mem::size_of::<SceneUniforms>(), 272);
+        assert_eq!(std::mem::size_of::<SceneUniforms>(), 352);
         assert_eq!(std::mem::align_of::<SceneUniforms>(), 4);
         // El offset de `lights` debe coincidir con el del struct WGSL: 144 B de
         // los campos anteriores, y `LightSlots` pide alineación de 16 en GPU.
         assert_eq!(std::mem::offset_of!(SceneUniforms, lights), 144);
         assert_eq!(std::mem::size_of::<LightSlots>(), 128);
+        // La matriz de la key light va justo detrás de las ranuras y el control
+        // de PCF al final, cerrando el uniform en 352 B.
+        assert_eq!(std::mem::offset_of!(SceneUniforms, shadow_vp), 272);
+        assert_eq!(std::mem::offset_of!(SceneUniforms, shadow), 336);
+    }
+
+    /// El pase de sombras comparte el uniform de la escena y solo lee
+    /// `view_proj`: si este WGSL no valida, el depth pass se cae en la GPU.
+    #[test]
+    fn shadow_wgsl_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(SHADOW_WGSL).expect("shadow.wgsl inválido");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .expect("WGSL de sombras no valida");
     }
 
     #[test]
@@ -1918,7 +2197,7 @@ mod tests {
             depth_format,
         );
         if let Some((vertices, indices)) = mesh {
-            renderer.replace_scene_mesh(&device, vertices, indices);
+            renderer.replace_scene_mesh(&device, vertices, indices, indices.len());
         }
         renderer.set_lights(lights);
         let mut frame = crate::xr::StereoFrame::mono(

@@ -29,9 +29,19 @@ struct SceneUniforms {
     comfort: vec4<f32>,
     // Luces puntuales editables del `SceneDocument`; vacías en la demo.
     lights: LightSlots,
+    // View-projection del volumen de la key light (módulo `shadows` del Rust).
+    // El orden importa: `SceneUniforms` en Rust espeja campo a campo este struct.
+    shadow_vp: mat4x4<f32>,
+    // x = mapa activo, y = lado de un texel en coordenadas de textura,
+    // z = holgura por la normal en metros, w = cuánto oscurece la sombra.
+    shadow: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
+// Mapa de profundidad de la key light y su comparador, compartidos por los dos
+// ojos: la sombra no depende de la cámara.
+@group(1) @binding(0) var shadow_map: texture_depth_2d;
+@group(1) @binding(1) var shadow_sampler: sampler_comparison;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -63,6 +73,35 @@ fn comfort_factor(ndc: vec2<f32>, aperture: f32) -> f32 {
     return 1.0 - t * 0.75 * strength;
 }
 
+// Fracción de la key light que llega a un punto: 1 = despejado, 0 = tapado.
+// PCF 3×3, nueve comparaciones con filtro y su media: es lo que da borde blando
+// en vez de diente de sierra.
+fn shadow_factor(world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (scene.shadow.x < 0.5) {
+        return 1.0;
+    }
+    // Holgura por la normal: el receptor se desplaza ~2 texeles hacia la luz
+    // antes de proyectarse. Sin ella la superficie se sombra a sí misma con
+    // rayas (acné), porque el depth interpolado nunca coincide con el guardado.
+    let p = scene.shadow_vp * vec4<f32>(world_pos + n * scene.shadow.z, 1.0);
+    // En WebGPU el clip +Y es arriba y la fila 0 de la textura también: de ahí
+    // que la segunda componente se voltee al pasar a coordenadas de textura.
+    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    if (any(uv < vec2<f32>(0.0, 0.0)) || any(uv > vec2<f32>(1.0, 1.0)) || p.z > 1.0) {
+        // Fuera del volumen de la luz no hay nada proyectado: se ilumina igual.
+        return 1.0;
+    }
+    let t = scene.shadow.y;
+    var sum = 0.0;
+    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+        for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+            sum = sum + textureSampleCompareLevel(
+                shadow_map, shadow_sampler, uv + vec2<f32>(f32(ox), f32(oy)) * t, p.z);
+        }
+    }
+    return mix(1.0, sum / 9.0, scene.shadow.w);
+}
+
 @vertex
 fn vs_main(model: VertexInput) -> VertexOutput {
     var out: VertexOutput;
@@ -88,18 +127,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let light = normalize(scene.light_dir.xyz);
     let n = normalize(in.normal);
     let view_dir = normalize(scene.camera_pos.xyz - in.world_pos);
+    // Solo la key light se ocluye: el relleno, el ambiente, el rim y las
+    // puntuales editables siguen dando igual en sombra (v1 deliberado).
+    let shadow = shadow_factor(in.world_pos, n);
 
     // Key light (Lambert) + luz de relleno fría desde el lado opuesto.
     let ndotl = max(dot(n, light), 0.0);
     let ambient = 0.14 + 0.10 * max(n.y, 0.0);
-    let diffuse = ndotl * 0.78;
+    let diffuse = ndotl * 0.78 * shadow;
     let fill_dir = normalize(vec3<f32>(-light.x, 0.35, -light.z));
     let fill = max(dot(n, fill_dir), 0.0) * 0.22;
 
     // Especular Blinn-Phong con exponente dependiente del blend dimensional.
     let half_dir = normalize(light + view_dir);
     let spec_power = 24.0 + 40.0 * clamp(scene.params.z, 0.0, 1.0);
-    let spec = pow(max(dot(n, half_dir), 0.0), spec_power) * 0.30;
+    let spec = pow(max(dot(n, half_dir), 0.0), spec_power) * 0.30 * shadow;
 
     // Rim light: separa siluetas del fondo, especialmente útil en VR.
     let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0) * 0.18;

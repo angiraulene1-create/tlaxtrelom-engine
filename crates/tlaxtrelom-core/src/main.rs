@@ -96,7 +96,7 @@ struct Engine {
 impl Engine {
     fn new(window: Arc<Window>, cfg: Config) -> Result<Self> {
         let gpu = pollster::block_on(Gpu::new(window.clone(), &cfg))?;
-        let renderer = Renderer::new(
+        let mut renderer = Renderer::new(
             &gpu.device,
             gpu.config.format,
             gpu.hdr_format,
@@ -104,6 +104,7 @@ impl Engine {
             gpu.samples,
             gpu.depth_format,
         );
+        renderer.set_shadows(cfg.shadows);
 
         // FullDive: mock en desarrollo, replay en tests, hardware en producción.
         let fulldive = FullDiveHandle::spawn(cfg.fulldive.clone())
@@ -142,7 +143,6 @@ impl Engine {
         // ── Escena del autor: .tlxscene y/o editor ───────────────────────────
         // Cargar y hornear antes de entrar al frame loop: un TLXSC roto aborta
         // el arranque con contexto, no parpadea una escena a medias.
-        let mut renderer = renderer;
         let editor = if cfg.scene.is_some() || cfg.edit {
             let doc = match &cfg.scene {
                 Some(path) if path.exists() => SceneDocument::load_file(path)?,
@@ -160,7 +160,7 @@ impl Engine {
             let (vertices, indices) = doc
                 .bake(&[])
                 .context("la escena no se pudo hornear en la malla de escena")?;
-            renderer.replace_scene_mesh(&gpu.device, &vertices, &indices);
+            renderer.replace_scene_mesh(&gpu.device, &vertices, &indices, indices.len());
             // Las luces del archivo también entran: sin esto una escena
             // guardada con `L` se vería a oscuras hasta la primera edición.
             renderer.set_lights(&doc.lights());
@@ -186,7 +186,7 @@ impl Engine {
                                     .doc()
                                     .bake(&[])
                                     .context("la malla importada no se pudo hornear")?;
-                                renderer.replace_scene_mesh(&gpu.device, &v, &i);
+                                renderer.replace_scene_mesh(&gpu.device, &v, &i, i.len());
                                 eprintln!(
                                     "[tlaxtrelom] importado {} como objeto {idx}",
                                     obj.display()
@@ -242,7 +242,15 @@ impl Engine {
 
         let raw_dt = now.saturating_duration_since(self.last_frame);
         self.last_frame = now;
-        let dt = raw_dt.min(self.cfg.max_frame_dt);
+        // Con una captura pendiente el reloj virtual avanza un paso fijo en vez
+        // del tiempo real: `elapsed` alimenta el `time` del tonemap y la
+        // animación dimensional, así que dos ejecuciones del mismo frame tienen
+        // que dar los mismos píxeles o el PNG no sirve para comparar versiones.
+        let dt = if self.cfg.screenshot.is_some() {
+            Duration::from_nanos(1_000_000_000 / self.cfg.target_fps.max(1) as u64)
+        } else {
+            raw_dt.min(self.cfg.max_frame_dt)
+        };
         self.elapsed += dt;
         let frame_started = Instant::now();
 
@@ -554,9 +562,9 @@ impl Engine {
             return;
         }
         match editor.bake_preview() {
-            Ok((vertices, indices)) => {
+            Ok((vertices, indices, casters)) => {
                 self.renderer
-                    .replace_scene_mesh(&self.gpu.device, &vertices, &indices);
+                    .replace_scene_mesh(&self.gpu.device, &vertices, &indices, casters);
                 // Las luces no viajan en la malla: son uniforms, así que se
                 // reenvían en cada rehornado (crear/borrar/mover/escalar).
                 let lights = editor.doc().lights();

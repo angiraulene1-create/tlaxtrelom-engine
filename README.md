@@ -108,7 +108,7 @@ cargo run -p tlaxtrelom-core --bin tlaxtrelom -- --stereo
 make -C native/tlaxtrelom-geometry test
 make -C native/tlaxtrelom-spatial test
 make -C native/tlaxtrelom-harmonyos test
-cargo test -p tlaxtrelom-core --all-features   # 208 pruebas, 6 de GPU en --ignored
+cargo test -p tlaxtrelom-core --all-features   # 218 pruebas, 6 de GPU en --ignored
 
 # 5. Herramientas de autoría
 (cd python && python3 -m tlaxtrelom_tools.cli selftest)
@@ -158,6 +158,7 @@ cualquier otro flag es un error duro, nunca un *silent ignore*.
 | `--dimension-blend <f>` | dónde se está del espectro [0, 1] (0.5): mezcla la cámara ortográfica del `2.5d` con la perspectiva del `3d` en `3.5d`, y la proyección 3D con la 4D en `4.5d` |
 | `--dimension-focal <f>` | distancia focal N-D [0.1, 1000] (6.0) |
 | `--msaa <n>` | muestras MSAA {1, 2, 4} (1) |
+| `--no-shadows` | apaga la sombra proyectada de la key light (va encendida: un pase de depth 1024² + PCF 3×3; no existe en `2d`) |
 | `--fulldive` | activa la pila FullDive (viene desactivada: es un complemento experimental) |
 | `--no-fulldive` | apaga FullDive aunque esté el mock o un replay cargado |
 | `--secure` | exige confianza ≥ 0.75 para acciones discretas |
@@ -182,9 +183,13 @@ Ver [Tlaxtrelom IR](docs/03-tlaxtrelom-ir.md).
 
 - Runtime Rust con ventana, estéreo, recuperación de superficie, telemetría y
   selftest determinista.
-- Render en dos pases: escena a un target HDR lineal (`Rgba16Float`, con caída a
-  `Rgba32Float` y a 8 bits) y presentación con exposición, tonemap ACES y
-  dither (`shaders/present.wgsl`). La **viñeta de confort** vive en el pase de
+- Render en tres pases: depth de la key light a un mapa `Depth32Float` de 1024²,
+  escena a un target HDR lineal (`Rgba16Float`, con caída a `Rgba32Float` y a 8
+  bits) y presentación con exposición, tonemap ACES y dither
+  (`shaders/present.wgsl`). La **sombra proyectada** la arma `shadows.rs`: un
+  volumen ortográfico de 40 m que sigue a la cámara pero ancla su rejilla al
+  mundo (sin *shimmer* al andar), y el receptor la consulta con PCF 3×3 y
+  *normal offset* en `scene3d.wgsl`. Se omite en `2d` y con `--no-shadows`. La **viñeta de confort** vive en el pase de
   escena: `XrSession::begin_frame` la calcula con `ComfortVignette` (velocidad
   angular desenvuelta), la viaja en `StereoFrame::comfort_aperture` y
   `scene3d.wgsl` la aplica por ojo desde el uniform `scene.comfort.x` — 1.0 en

@@ -152,6 +152,7 @@ crates/
     #  headless.rs                     selftest sin ventana (--json)
     #  scene.rs editor.rs              documento .tlxscene (TLXSC v2) y lógica de edición sin GPU
     #  png.rs                          PNG RGBA8 sin dependencias: las capturas (--screenshot, F2)
+    #  shadows.rs                      volumen ortográfico de la key light y su rejilla anti-shimmer
   xtask                # orquestador de CI y builds (crates/xtask/src/main.rs)
 native/
   tlaxtrelom-geometry   # C++20: cluster DAG + streamer + frustum culling; GEO_ABI_VERSION = 2
@@ -351,9 +352,11 @@ y libera en el `store`; el triple buffer no asigna y tiene cotas duras.
 
 ## 5. Frame pipeline
 
-Estado implementado (`crates/tlaxtrelom-core/src/renderer.rs`): dos pases por
-frame —`tlaxtrelom.scene` (escena lineal al target HDR, con un draw recortado
-por ojo en estéreo) y `tlaxtrelom.present` (tonemap al swapchain).
+Estado implementado (`crates/tlaxtrelom-core/src/renderer.rs`): tres pases por
+frame —`tlaxtrelom.shadow` (profundidad de la escena vista desde la key light,
+UNA vez por frame y no por ojo), `tlaxtrelom.scene` (escena lineal al target
+HDR, con un draw recortado por ojo en estéreo) y `tlaxtrelom.present` (tonemap
+al swapchain).
 
 `F2` y `--screenshot` repiten ese segundo pase sobre una textura marcada
 `COPY_SRC` y leen el resultado (`Renderer::capture` + `png.rs`), así que la
@@ -368,6 +371,10 @@ captura es lo que se ve —estéreo incluido— y no el búfer intermedio.
                  ┌──────▼──────┐
                  │ interpolate │  alpha = accumulator / dt
                  └──────┬──────┘
+                 ┌──────▼──────────────────────────────┐
+                 │ pass 0: depth de la key light       │ shaders/shadow.wgsl
+                 │ mapa Depth32Float 1024², 1×/frame   │ (sin fragment: no escribe color)
+                 └──────┬──────────────────────────────┘
                  ┌──────▼──────────────────────────────┐
                  │ pass 1: escena N-D/3D → HDR lineal  │ shaders/scene3d.wgsl
                  │ target Rgba16Float + MSAA           │ (solo entrega color lineal)
