@@ -239,7 +239,7 @@ Desde `v0.3.2` la cadencia está automatizada: **empujar una etiqueta anotada
 `v*` es lo que construye y publica los instaladores**. El workflow
 `.github/workflows/release.yml` —también lanzable a mano con
 `workflow_dispatch` e input `tag` para readjuntar artefactos de un release ya
-publicado— corre `cargo xtask package --platform linux` en `ubuntu-latest` y
+publicado— corre `cargo xtask package --platform linux` en `ubuntu-22.04` y
 `--platform windows` en `windows-latest`; el de `--platform harmonyos --cross`
 es **opt-in**: solo intenta correr si la variable de repositorio
 `OHOS_NDK_URL` apunta a un NDK OpenHarmony descargable, y como `continue-on-error`
@@ -255,7 +255,8 @@ etiquetas con sufijo semver (`-alpha.N`, `-beta`, `-rc`) reciben el flag
 experimental» al principio de las notas. El job Linux corre en
 `ubuntu-22.04` a propósito: fija la glibc mínima de los binarios en 2.35;
 en el runner más nuevo salían exigiendo glibc 2.43 y el AppImage no arrancaba
-en distros un poco más viejas.
+en distros un poco más viejas. Instala `librsvg2-common` para que el validador
+de iconos de Flatpak pueda leer el SVG empaquetado.
 
 Pasos del humano (el resto lo hace GitHub):
 
