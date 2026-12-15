@@ -39,7 +39,7 @@
 | `IntentGate`: watchdog, confianza, zona muerta con histéresis, clamp de velocidad y aceleración, *dwell*, E-Stop | Implementado | `gate.rs` |
 | Predicción en el motor (75 ms) con flag `PREDICTED` | Implementado | `main.rs` (frame loop) |
 | Modelo de seguridad somatosensorial, biométrica y de desacoplamiento | Implementado *(lógica; no hay actuador detrás)* | `fulldive.rs` (`SomatosensoryLimiter`, `BiotelemetryWatchdog`, `GradualDetachmentController`) |
-| Relay de telemetría y pánico distribuido sobre **UDP** (magic `TLX1`, CRC32) | Implementado *(biblioteca; `main()` no arranca el bucle de escucha)* | `services/tlaxtrelom-relay/` (Go) |
+| Seguimiento de sesiones y difusión de pánico sobre **UDP** (magic `TLX1`, CRC32) | Implementado *(demonio funcional; escucha en loopback por defecto)* | `services/tlaxtrelom-relay/` (Go) |
 | Espejo de los límites de seguridad en el SDK administrado | Implementado | `dotnet/Tlaxtrelom.Engine/FullDiveSafetyMonitor.cs` |
 | Host de referencia C++17/OpenXR multiplataforma (ventana XR, audio, vibración, relay) | **No presente en este árbol** | `native/` solo contiene `tlaxtrelom-geometry`, `tlaxtrelom-hal`, `tlaxtrelom-harmonyos`, `tlaxtrelom-spatial`; ver § 1.4 |
 | Transporte USB de hardware | **Destino** | `UsbSource::open` falla con error explícito; el contrato es `/dev/tlaxtrelom-neuro0` |
@@ -316,16 +316,22 @@ crc32      u32 BE   (CRC-32 IEEE sobre cabecera + payload)
 ```
 
 - Cabecera de 28 bytes y CRC de 4; `DecodePacket` exige `len ≥ 32` y rechaza
-  *magic* distinto (`ErrInvalidMagic`) o CRC que no cuadra (`ErrCorruptCRC`).
-- El servidor (`RelayServer`) indexa sesiones por `user_id` con
-  `LastAddr`/`LastSequence`/`LastSeen` y poda las antiguas con `PruneStale`.
-- Un paquete `BiometricPanic` marca la sesión y **difunde un E-Stop** a los pares
-  (`EMERGENCY_ESTOP_TRIGGERED`); el fail-safe del lado del cliente es el del § 7.
-- **Límite honesto**: `main()` del relay solo imprime una cabecera; el bucle de
-  escucha (`ListenUDP` + `ProcessPacket`) no está cableado en el binario. El
-  contrato del *wire format* lo verifica `services/tlaxtrelom-relay/test_relay.py`
-  (reimplementa la codificación en Python; solo invoca `go test` si el toolchain
-  Go está en el `PATH`).
+  *magic*, versión o tipo no admitidos, y CRC que no cuadra.
+- El servidor (`RelayServer`) registra sesiones recibidas por `user_id` con
+  `LastAddr`/`LastSequence`/`LastSeen`, poda las antiguas y escucha UDP hasta
+  recibir SIGINT/SIGTERM. `main()` enlaza por defecto a `127.0.0.1:39100`;
+  `-listen` permite elegir otra interfaz y `-stale-after` cambia el vencimiento.
+- Heartbeat, pose y estado FullDive actualizan la dirección/actividad de la
+  sesión; no se retransmiten. Solo los paquetes de pánico generan salida.
+- Un paquete `BiometricPanic` marca la sesión y envía `EMERGENCY_ESTOP_TRIGGERED`
+  a las demás direcciones activas; el fail-safe del lado del cliente es el del § 7.
+- **Límite de seguridad:** TLX1 solo tiene CRC32, que detecta corrupción
+  accidental y no autentica ni cifra. El valor por defecto es loopback. Si se
+  configura una interfaz remota, debe aislarse con firewall/VPN y no exponerse
+  a redes no confiables. Este relay no sustituye una parada física.
+- El contrato del *wire format* lo verifica `services/tlaxtrelom-relay/test_relay.py`
+  (reimplementa la codificación en Python; solo invoca `go test` si Go está en
+  el `PATH`).
 
 ---
 

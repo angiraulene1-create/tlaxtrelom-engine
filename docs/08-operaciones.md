@@ -140,6 +140,20 @@ Flags relevantes:
 
 Un flag desconocido es un error, no un *silent ignore*.
 
+### 3.1 Relay UDP opcional
+
+```bash
+cd services/tlaxtrelom-relay
+go run .                         # 127.0.0.1:39100
+go run . -listen 0.0.0.0:39100  # solo en una red aislada
+```
+
+El relay acepta TLX1 y distribuye los paquetes de pánico a las sesiones activas.
+El protocolo no autentica clientes: el CRC32 no impide suplantación. Mantén el
+valor local por defecto o restringe cualquier interfaz remota con firewall/VPN.
+`Ctrl+C` y SIGTERM detienen el servicio limpiamente; `-stale-after` ajusta la
+caducidad de las sesiones (30 s por defecto).
+
 ---
 
 ## 4. Diagnóstico

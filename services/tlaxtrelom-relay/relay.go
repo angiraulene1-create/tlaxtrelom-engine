@@ -4,9 +4,15 @@
 package main
 
 import (
-	"fmt"
+	"context"
+	"errors"
+	"flag"
+	"log"
 	"net"
+	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -22,13 +28,20 @@ type RelayServer struct {
 	mu          sync.RWMutex
 	sessions    map[uint64]*Session
 	conn        *net.UDPConn
-	stopChan    chan struct{}
 	panicCount  uint64
 	packetCount uint64
 }
 
 func NewRelayServer(port int) (*RelayServer, error) {
-	addr := &net.UDPAddr{Port: port}
+	return NewRelayServerAt(&net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port})
+}
+
+// NewRelayServerAt binds to an explicit address. Callers that bind beyond
+// loopback must provide their own network isolation: TLX1 has CRC, not auth.
+func NewRelayServerAt(addr *net.UDPAddr) (*RelayServer, error) {
+	if addr == nil || addr.Port < 0 || addr.Port > 65535 {
+		return nil, errors.New("invalid UDP listen address")
+	}
 	conn, err := net.ListenUDP("udp", addr)
 	if err != nil {
 		return nil, err
@@ -36,8 +49,77 @@ func NewRelayServer(port int) (*RelayServer, error) {
 	return &RelayServer{
 		sessions: make(map[uint64]*Session),
 		conn:     conn,
-		stopChan: make(chan struct{}),
 	}, nil
+}
+
+func (s *RelayServer) Addr() *net.UDPAddr {
+	addr, _ := s.conn.LocalAddr().(*net.UDPAddr)
+	if addr == nil {
+		return nil
+	}
+	return addr
+}
+
+func (s *RelayServer) Close() error { return s.conn.Close() }
+
+// Serve receives valid TLX1 datagrams until ctx is cancelled or the socket
+// fails. Emergency packets are sent to the other currently active sessions.
+func (s *RelayServer) Serve(ctx context.Context, staleAfter time.Duration) error {
+	buf := make([]byte, 65535)
+	nextPrune := time.Now().Add(time.Second)
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err := s.conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
+			return err
+		}
+		n, src, err := s.conn.ReadFromUDP(buf)
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				if ctx.Err() != nil {
+					return nil
+				}
+				if time.Now().After(nextPrune) {
+					s.PruneStale(staleAfter)
+					nextPrune = time.Now().Add(time.Second)
+				}
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+
+		if time.Now().After(nextPrune) {
+			s.PruneStale(staleAfter)
+			nextPrune = time.Now().Add(time.Second)
+		}
+		response, err := s.ProcessPacket(buf[:n], src)
+		if err != nil {
+			continue // malformed datagrams are dropped; the daemon remains available.
+		}
+		if response != nil {
+			s.broadcastToPeers(src, response)
+		}
+	}
+}
+
+func (s *RelayServer) broadcastToPeers(source *net.UDPAddr, packet []byte) {
+	s.mu.RLock()
+	peers := make([]*net.UDPAddr, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		if sess.LastAddr == nil || (sess.LastAddr.IP.Equal(source.IP) && sess.LastAddr.Port == source.Port) {
+			continue
+		}
+		addr := *sess.LastAddr
+		peers = append(peers, &addr)
+	}
+	s.mu.RUnlock()
+	for _, peer := range peers {
+		_, _ = s.conn.WriteToUDP(packet, peer)
+	}
 }
 
 func (s *RelayServer) ProcessPacket(data []byte, src *net.UDPAddr) ([]byte, error) {
@@ -97,5 +179,28 @@ func (s *RelayServer) PruneStale(timeout time.Duration) int {
 }
 
 func main() {
-	fmt.Println("Tlaxtrelom Telemetry & FullDive Relay daemon (Go)")
+	listen := flag.String("listen", "127.0.0.1:39100", "UDP listen address (TLX1 has no authentication)")
+	staleAfter := flag.Duration("stale-after", 30*time.Second, "session expiry timeout")
+	flag.Parse()
+	if *staleAfter <= 0 {
+		log.Fatal("-stale-after must be positive")
+	}
+	addr, err := net.ResolveUDPAddr("udp", *listen)
+	if err != nil {
+		log.Fatalf("invalid -listen address: %v", err)
+	}
+	server, err := NewRelayServerAt(addr)
+	if err != nil {
+		log.Fatalf("listen %s: %v", addr, err)
+	}
+	defer server.Close()
+	if !addr.IP.IsLoopback() {
+		log.Printf("WARNING: listening on %s without packet authentication; isolate this network", server.Addr())
+	}
+	log.Printf("Tlaxtrelom relay listening on %s", server.Addr())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := server.Serve(ctx, *staleAfter); err != nil {
+		log.Fatalf("relay stopped: %v", err)
+	}
 }

@@ -241,13 +241,13 @@ hardware real.
 - Backend OpenXR real: contrato definido, integración pendiente.
 - Firmware BCI: no existe; los decoders EEG/EMG de pruebas y replay son
   surrogados deterministas, no hardware.
-- El relay Go y el SDK C# no enlazan contra el runtime: sus pruebas en CI son
-  standalone y no cubren la integración end-to-end. Además el runner no instala
-  `go` ni `dotnet`, así que lo que se valida es el contrato de bytes (TLX1 +
-  CRC32) reimplementado en Python, no el compilado de aquellos.
-- `services/tlaxtrelom-relay/relay.go:99`: `main()` sólo imprime una línea. El
-  `RelayServer` con `ListenUDP` existe y su encuadernado está probado, pero el
-  demonio nunca abre socket.
+- El relay Go ya tiene un daemon UDP funcional, pero el protocolo TLX1 no
+  autentica ni cifra. Se enlaza a loopback por defecto; una configuración remota
+  requiere aislamiento de red. El SDK C# y el relay no enlazan contra el
+  runtime, así que la integración end-to-end sigue pendiente.
+- El runner de CI no instala `go` ni `dotnet`: valida el contrato de bytes TLX1
+  con Python, y compila/ejecuta los componentes solo si esas toolchains están
+  disponibles localmente.
 - `native/tlaxtrelom-spatial/spatial.zig` comparte la ABI del kernel C y no la
   compila ninguna ruta de build ni de CI: la contrapartida en Zig está sin
   verificar.

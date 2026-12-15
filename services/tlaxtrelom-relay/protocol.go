@@ -13,9 +13,9 @@ const (
 	PacketMagic   uint32 = 0x544C5831 // "TLX1"
 	PacketVersion uint16 = 1
 
-	TypeHeartbeat     uint16 = 0
-	TypeVrHeadPose    uint16 = 1
-	TypeFullDiveState uint16 = 2
+	TypeHeartbeat      uint16 = 0
+	TypeVrHeadPose     uint16 = 1
+	TypeFullDiveState  uint16 = 2
 	TypeBiometricPanic uint16 = 3
 )
 
@@ -36,9 +36,11 @@ type NetworkPacket struct {
 }
 
 var (
-	ErrInvalidMagic = errors.New("tlaxtrelom: invalid packet magic")
-	ErrCorruptCRC   = errors.New("tlaxtrelom: packet crc32 mismatch")
-	ErrTooShort     = errors.New("tlaxtrelom: packet buffer too short")
+	ErrInvalidMagic   = errors.New("tlaxtrelom: invalid packet magic")
+	ErrInvalidVersion = errors.New("tlaxtrelom: unsupported packet version")
+	ErrInvalidType    = errors.New("tlaxtrelom: unsupported packet type")
+	ErrCorruptCRC     = errors.New("tlaxtrelom: packet crc32 mismatch")
+	ErrTooShort       = errors.New("tlaxtrelom: packet buffer too short")
 )
 
 // EncodePacket serializa un paquete a formato binario de red.
@@ -79,12 +81,20 @@ func DecodePacket(data []byte) (*NetworkPacket, error) {
 	if expectedCrc != actualCrc {
 		return nil, ErrCorruptCRC
 	}
+	version := binary.BigEndian.Uint16(data[4:6])
+	if version != PacketVersion {
+		return nil, ErrInvalidVersion
+	}
+	pktType := binary.BigEndian.Uint16(data[6:8])
+	if pktType > TypeBiometricPanic {
+		return nil, ErrInvalidType
+	}
 
 	pkt := &NetworkPacket{
 		Header: PacketHeader{
 			Magic:     magic,
-			Version:   binary.BigEndian.Uint16(data[4:6]),
-			Type:      binary.BigEndian.Uint16(data[6:8]),
+			Version:   version,
+			Type:      pktType,
 			Sequence:  binary.BigEndian.Uint32(data[8:12]),
 			UserID:    binary.BigEndian.Uint64(data[12:20]),
 			Timestamp: binary.BigEndian.Uint64(data[20:28]),
