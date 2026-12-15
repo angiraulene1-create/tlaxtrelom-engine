@@ -84,6 +84,10 @@ pub struct Config {
     /// Proyección de la key light encendida (por defecto). Apagarla ahorra un
     /// pase de profundidad y los 4 MiB de su mapa.
     pub shadows: bool,
+    /// Exposición del pase de presentación HDR.
+    pub exposure: f32,
+    /// Intensidad de bloom [0, 2]. 0 lo desactiva.
+    pub bloom: f32,
 }
 
 impl Default for Config {
@@ -109,6 +113,8 @@ impl Default for Config {
             edit: false,
             screenshot: None,
             shadows: true,
+            exposure: 1.0,
+            bloom: 0.35,
         }
     }
 }
@@ -209,6 +215,8 @@ impl Config {
                     cfg.screenshot = Some(PathBuf::from(path));
                 }
                 "--no-shadows" => cfg.shadows = false,
+                "--exposure" => cfg.exposure = parse_value(&mut it, "--exposure")?,
+                "--bloom" => cfg.bloom = parse_value(&mut it, "--bloom")?,
                 "--json" => cfg.json = true,
                 "--secure" => {
                     cfg.fulldive.mock = false;
@@ -273,6 +281,12 @@ impl Config {
                 self.dimension.blend,
                 self.xr.perspective_blend
             );
+        }
+        if !self.exposure.is_finite() || !(0.05..=8.0).contains(&self.exposure) {
+            bail!("exposure fuera de rango [0.05, 8.0]: {}", self.exposure);
+        }
+        if !self.bloom.is_finite() || !(0.0..=2.0).contains(&self.bloom) {
+            bail!("bloom fuera de rango [0.0, 2.0]: {}", self.bloom);
         }
         self.xr.validate().context("configuración XR inválida")?;
         self.gate
@@ -379,6 +393,8 @@ OPCIONES:
     --dimension-focal <f>   distancia focal N-D [0.1, 1000] (6.0)
     --msaa <n>              antialiasing 1, 2 o 4 muestras (1)
     --no-shadows            apaga la sombra proyectada de la key light (va encendida)
+    --exposure <f>          exposición HDR [0.05, 8.0] (1.0)
+    --bloom <f>             intensidad de bloom [0.0, 2.0] (0.35, 0 desactiva)
     --scene <archivo>       carga una escena .tlxscene (TLXSC) en la ventana
     --import <archivo.obj>  importa una malla Wavefront como objeto editable
                             (requiere --edit; también se importa en caliente con I)

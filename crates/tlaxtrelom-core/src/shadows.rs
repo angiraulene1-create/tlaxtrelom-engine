@@ -14,8 +14,15 @@
 //! píxel tiembla entre frames (*shadow shimmer*): se ve como granos que
 //! parpadean en todo lo sombreado, y lo quita [`snap_to_texel`], que ancla la
 //! rejilla del mapa al mundo en lugar de anclarla al centro de cámara.
+//!
+//! Las ranuras editables son puntuales y no tienen dirección, así que se
+//! sombrea con seis pirámides por foco ([`omni_jobs`]) guardadas en las capas
+//! 1.. de un array de profundidad. Esos mapas no siguen a nadie: se montan al
+//! hornear la escena y se copian al final del pase de depth, cuando la
+//! dirección de la key light sigue necesitando el suyo.
 
-use crate::xr::{look_at_forward, multiply, orthographic};
+use crate::scene::{SceneLight, LIGHT_MARKER_SIZE, MAX_SCENE_LIGHTS};
+use crate::xr::{look_at_forward, multiply, orthographic, perspective};
 
 /// Lado del mapa de profundidad, en texeles. 1024² de `Depth32Float` son 4 MiB
 /// y dan un texel de ~8 cm en un volumen de 40 m: de sobra para un iGPU.
@@ -153,9 +160,159 @@ fn normalize(a: [f32; 3]) -> [f32; 3] {
     [a[0] / len, a[1] / len, a[2] / len]
 }
 
-/// Aplica la matriz a un punto homogéneo (`w = 1`). Solo lo usan los tests: la
-/// proyección real la hace la GPU, y aquí basta con comprobar la matriz.
-#[cfg(test)]
+// ── Sombras de las ranuras editables ─────────────────────────────────────────
+//
+// Una luz puntual no tiene dirección, así que su sombra cabe en un cubo: seis
+// pirámides de 90° ancladas al propio foco. No siguen a la cámara (el foco ya
+// está quieto en el documento), así que las matrices se calculan una vez al
+// hornear la escena y no por frame.
+
+/// Lado de una cara del mapa cúbico, en texeles. Cuatro luces por seis caras a
+/// 192² son 3,7 MiB de `Depth32Float`: el mapa direccional sigue siendo la
+/// mitad gorda del presupuesto.
+pub const OMNI_TEXELS: u32 = 192;
+
+/// Caras por mapa cúbico.
+pub const OMNI_FACES: usize = 6;
+
+/// Capas del array de profundidad que comparte todo el subsistema: la 0 guarda
+/// el volumen de la key light y las siguientes, seis por ranura editable, las
+/// caras de ésas.
+pub const OMNI_LAYERS: u32 = 1 + MAX_SCENE_LIGHTS as u32 * OMNI_FACES as u32;
+
+/// Plano near de las pirámides. Traga entero el marcador cúbico que `bake`
+/// dibuja en cada foco (semidiagonal 0,208 m): sin ese hueco la bombilla se
+/// taparía a sí misma y la escena entera saldría en sombra.
+pub const OMNI_NEAR: f32 = LIGHT_MARKER_SIZE * 1.5;
+
+/// Alcance máximo que se sombrea desde una ranura editable, en metros. La luz
+/// sigue llegando más lejos —el término de iluminación no se recorta aquí—,
+/// pero a partir de esta distancia su sombra deja de calcularse, igual que el
+/// volumen direccional se acaba en [`SHADOW_VOLUME_RADIUS`].
+pub const OMNI_MAX_REACH: f32 = 25.0;
+
+/// Techo de esferas que se examinan al repartir trabajo: en un documento
+/// grande las más lejanas al punto de interés se descartan antes de llegar
+/// aquí (ver [`crate::scene::SceneDocument::caster_spheres`]).
+pub const OMNI_MAX_CASTERS: usize = 128;
+
+/// Esfera oclusora en el mismo espacio que los vértices de escena.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowSphere {
+    pub center: [f32; 3],
+    pub radius: f32,
+}
+
+/// Dirección de cada cara y su `up`, en el orden que define la capa: +X, −X,
+/// +Y, −Y, +Z, −Z. El `up` está elegido para que ninguna cara salga rodada y
+/// para que `look_at_forward` nunca tenga que improvisar un eje.
+const OMNI_FACES_DIR: [([f32; 3], [f32; 3]); OMNI_FACES] = [
+    ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ([0.0, 1.0, 0.0], [0.0, 0.0, -1.0]),
+    ([0.0, -1.0, 0.0], [0.0, 0.0, 1.0]),
+    ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+    ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+];
+
+/// Capa del array que ocupa la cara `face` de la luz `light`. La 0 está
+/// reservada al mapa direccional.
+pub fn omni_layer(light: usize, face: usize) -> u32 {
+    1 + (light.min(MAX_SCENE_LIGHTS - 1) * OMNI_FACES + face.min(OMNI_FACES - 1)) as u32
+}
+
+/// Reciproco del lado de una cara, en coordenadas de textura.
+pub fn omni_texel() -> f32 {
+    1.0 / OMNI_TEXELS.max(1) as f32
+}
+
+/// View-projection de la cara `face` de una luz puntual en `center`, con su
+/// propio alcance como plano far.
+pub fn omni_face_view_projection(center: [f32; 3], face: usize, reach: f32) -> [f32; 16] {
+    let center = [
+        if center[0].is_finite() {
+            center[0]
+        } else {
+            0.0
+        },
+        if center[1].is_finite() {
+            center[1]
+        } else {
+            0.0
+        },
+        if center[2].is_finite() {
+            center[2]
+        } else {
+            0.0
+        },
+    ];
+    let reach = if reach.is_finite() {
+        reach.clamp(OMNI_NEAR * 2.0, OMNI_MAX_REACH)
+    } else {
+        OMNI_MAX_REACH
+    };
+    let (dir, up) = OMNI_FACES_DIR[face.min(OMNI_FACES - 1)];
+    let target = [center[0] + dir[0], center[1] + dir[1], center[2] + dir[2]];
+    multiply(
+        &perspective(std::f32::consts::FRAC_PI_2, 1.0, OMNI_NEAR, reach),
+        &look_at_forward(center, target, up),
+    )
+}
+
+/// Una cara con trabajo: qué luz, qué cara, y con qué matriz se dibuja.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OmniJob {
+    pub light: usize,
+    pub face: usize,
+    pub view_proj: [f32; 16],
+}
+
+impl OmniJob {
+    pub fn layer(&self) -> u32 {
+        omni_layer(self.light, self.face)
+    }
+}
+
+/// Reparte el trabajo: solo las caras de las ranuras que tienen algo delante
+/// merecen un pase de depth. Sin casters no hay ninguna; una luz tapada por
+/// una esfera a 40 m tampoco la cuenta porque está fuera de su alcance.
+pub fn omni_jobs(lights: &[SceneLight], casters: &[ShadowSphere]) -> Vec<OmniJob> {
+    let mut jobs = Vec::new();
+    for (i, light) in lights.iter().take(MAX_SCENE_LIGHTS).enumerate() {
+        let reach = light.range.clamp(OMNI_NEAR * 2.0, OMNI_MAX_REACH);
+        for face in 0..OMNI_FACES {
+            let m = omni_face_view_projection(light.position, face, light.range);
+            let covered = casters.iter().take(OMNI_MAX_CASTERS).any(|s| {
+                let v = [
+                    s.center[0] - light.position[0],
+                    s.center[1] - light.position[1],
+                    s.center[2] - light.position[2],
+                ];
+                let dist = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                if !(s.radius.is_finite() && dist - s.radius <= reach) {
+                    return false;
+                }
+                // Con una pirámide de 90° simétrica y `w = z` de la vista, los
+                // cuatro lados son `|x| ≤ z` y `|y| ≤ z`: basta la holgura del
+                // radio para no perder una cara por rozar el borde.
+                let q = project(&m, s.center);
+                q[3] > -s.radius && q[0].abs() <= q[3] + s.radius && q[1].abs() <= q[3] + s.radius
+            });
+            if covered {
+                jobs.push(OmniJob {
+                    light: i,
+                    face,
+                    view_proj: m,
+                });
+            }
+        }
+    }
+    jobs
+}
+
+/// Aplica la matriz a un punto homogéneo (`w = 1`). La usan [`omni_jobs`] para
+/// decidir qué caras tienen trabajo y los tests para comprobar las matrices:
+/// la proyección real la hace la GPU.
 fn project(m: &[f32; 16], p: [f32; 3]) -> [f32; 4] {
     [
         m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
@@ -329,5 +486,149 @@ mod tests {
             "holgura fuera de sitio: {}",
             light.normal_bias
         );
+    }
+
+    // ── Mapas cúbicos de las ranuras editables ───────────────────────────────
+
+    use crate::scene::SceneLight;
+
+    fn bulb(at: [f32; 3], reach: f32) -> SceneLight {
+        SceneLight {
+            position: at,
+            color: [1.0, 1.0, 1.0],
+            range: reach,
+        }
+    }
+
+    fn sphere(at: [f32; 3], radius: f32) -> ShadowSphere {
+        ShadowSphere { center: at, radius }
+    }
+
+    /// Clip de un punto en la cara `face` de una luz en `at`.
+    fn face_clip(at: [f32; 3], face: usize, reach: f32, p: [f32; 3]) -> [f32; 4] {
+        project(&omni_face_view_projection(at, face, reach), p)
+    }
+
+    #[test]
+    fn every_face_frames_a_ninety_degree_pyramid() {
+        // La cara +X de un foco en el origen: lo que está delante (x > 0) y
+        // dentro del cono cuadra; lo que está al lado o detrás, no.
+        let inside = face_clip([0.0; 3], 0, 10.0, [5.0, 0.0, 0.0]);
+        assert!(
+            inside[3] > 0.0 && inside[0].abs() <= inside[3] && inside[1].abs() <= inside[3],
+            "clip {inside:?}"
+        );
+        let behind = face_clip([0.0; 3], 0, 10.0, [-5.0, 0.0, 0.0]);
+        assert!(behind[3] < 0.0, "delante de la cara contraria: {behind:?}");
+        let sideways = face_clip([0.0; 3], 0, 10.0, [0.5, 0.0, 4.0]);
+        assert!(
+            sideways[0].abs() > sideways[3],
+            "fuera de la pirámide y cabe igual: {sideways:?}"
+        );
+        // Bisectriz exacta de 90°: la cara +X mira a +X con `right` = −Z y
+        // `up` = +Y, así que el vértice del cono está en (k, k, −k). A 45° el
+        // borde roza, no se pasa.
+        let edge = face_clip([0.0; 3], 0, 10.0, [4.0, 4.0, -4.0]);
+        assert!(
+            (edge[0] - edge[3]).abs() < 1e-5 && (edge[1] - edge[3]).abs() < 1e-5,
+            "el cono no es de 90°: {edge:?}"
+        );
+        // Y la profundidad crece al alejarse, con `near` tragando la bombilla.
+        let near = face_clip([0.0; 3], 0, 10.0, [1.0, 0.0, 0.0]);
+        let far = face_clip([0.0; 3], 0, 10.0, [4.0, 0.0, 0.0]);
+        assert!(
+            near[2] / near[3] < far[2] / far[3],
+            "profundidad invertida: {near:?} vs {far:?}"
+        );
+        assert!(
+            far[2] / far[3] < 1.0,
+            "4 m con alcance 10 sale del mapa: {}",
+            far[2] / far[3]
+        );
+    }
+
+    #[test]
+    fn the_near_plane_swallows_the_bulb_marker_whole() {
+        // El marcador es un cubo de `LIGHT_MARKER_SIZE` centrado en el foco: su
+        // semidiagonal es la peor distancia. Si el near no la supera, la luz se
+        // sombrearía a sí misma en las seis caras y la escena saldría a oscuras.
+        let half_diagonal = LIGHT_MARKER_SIZE * (3.0f32).sqrt() / 2.0;
+        assert!(
+            OMNI_NEAR > half_diagonal,
+            "el near ({OMNI_NEAR}) se come el marcador ({half_diagonal}) pero no lo traga"
+        );
+    }
+
+    #[test]
+    fn jobs_only_cover_the_faces_something_blocks() {
+        let light = bulb([0.0, 0.0, 0.0], 8.0);
+        // Un cajón a 5 m en +Z solo puede tapar la cara 4.
+        let one = omni_jobs(&[light], &[sphere([0.0, 0.0, 5.0], 0.5)]);
+        assert_eq!(
+            one.iter().map(|j| (j.light, j.face)).collect::<Vec<_>>(),
+            vec![(0, 4)]
+        );
+        // Girado a −Y, la cara 3.
+        let other = omni_jobs(&[light], &[sphere([0.0, -5.0, 0.0], 0.5)]);
+        assert_eq!(other.iter().map(|j| j.face).collect::<Vec<_>>(), vec![3]);
+        // Sin casters no se dibuja nada; con un objeto enorme alrededor del
+        // foco, en cambio, no sobra ninguna cara.
+        assert!(omni_jobs(&[light], &[]).is_empty());
+        assert_eq!(
+            omni_jobs(&[light], &[sphere([0.0, 0.0, 0.0], 3.0)]).len(),
+            6
+        );
+    }
+
+    #[test]
+    fn jobs_stop_at_the_reach_of_their_light() {
+        // A 7 m con un alcance de 6 no hay nada que sombrear: la propia luz ya
+        // vale 0 allí, así que su mapa sobra.
+        let small = bulb([0.0, 0.0, 0.0], 6.0);
+        assert!(omni_jobs(&[small], &[sphere([0.0, 0.0, 7.0], 0.25)]).is_empty());
+        // El techo de sombreado corta las luces de documento absurdamente
+        // grandes: la sombra se rinde cerca, la iluminación llega lejos.
+        let huge = bulb([0.0, 0.0, 0.0], 900.0);
+        let m = omni_face_view_projection([0.0; 3], 4, huge.range);
+        let q = project(&m, [0.0, 0.0, OMNI_MAX_REACH * 2.0]);
+        assert!(
+            q[2] / q[3] > 1.0,
+            "el far sigue a {} en vez de {OMNI_MAX_REACH}",
+            OMNI_MAX_REACH * 2.0
+        );
+        // Y una esfera más lejos que ese techo no genera trabajo.
+        assert!(omni_jobs(&[huge], &[sphere([0.0, 0.0, OMNI_MAX_REACH + 5.0], 0.5)]).is_empty());
+    }
+
+    #[test]
+    fn layers_are_unique_and_never_touch_the_directional_map() {
+        assert_eq!(OMNI_LAYERS, 25);
+        assert_eq!(omni_layer(0, 0), 1);
+        assert_eq!(omni_layer(3, 5), 24);
+        let mut seen = std::collections::HashSet::new();
+        for light in 0..MAX_SCENE_LIGHTS {
+            for face in 0..OMNI_FACES {
+                assert!(seen.insert(omni_layer(light, face)), "capa repetida");
+            }
+        }
+        assert_eq!(seen.len(), (OMNI_LAYERS - 1) as usize);
+        assert_eq!(omni_texel(), 1.0 / OMNI_TEXELS as f32);
+    }
+
+    #[test]
+    fn a_broken_light_or_caster_yields_no_work_instead_of_nan() {
+        let broken = bulb([f32::NAN, 0.0, 0.0], f32::NAN);
+        let caster = sphere([0.0, 0.0, 4.0], 0.5);
+        // La comparación de distancia falla cerrada: sin NaN en el criterio no
+        // hay cara, y sin cara no hay pase que pueda llevar basura al uniform.
+        assert!(omni_jobs(&[broken], &[caster]).is_empty());
+        // Y si alguien construye la matriz igualmente, sale sanitizada.
+        let m = omni_face_view_projection([f32::NAN, 0.0, f32::INFINITY], 2, -1.0);
+        assert!(
+            m.iter().all(|v| v.is_finite()),
+            "una matriz con NaN llega al uniform"
+        );
+        // Radio basura: la esfera no decide nada.
+        assert!(omni_jobs(&[bulb([0.0; 3], 8.0)], &[sphere([0.0, 0.0, 1.0], f32::NAN)]).is_empty());
     }
 }

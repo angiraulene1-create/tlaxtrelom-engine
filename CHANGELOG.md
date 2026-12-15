@@ -12,6 +12,17 @@ explícita y no un accidente.
 
 ### Añadido
 
+- **Materiales PBR, sombras puntuales y presentación HDR configurable:** la
+  escena usa GGX/Smith/Schlick con parámetros por objeto `metallic`,
+  `roughness`, `emissive` y `ao`, editables desde la entrada numérica `T`.
+  Las luces puntuales proyectan sombras cúbicas (seis caras por foco), con
+  alcance de sombra de hasta 25 m y un presupuesto de 128 oclusores. La
+  presentación añade `--exposure` y `--bloom`; ambos valores se validan en la
+  configuración y bloom se puede apagar con `--bloom 0`. TLXSC v3 guarda los
+  materiales por objeto y por vértice, conserva la lectura de archivos v2 y
+  asigna valores por defecto a los campos nuevos. El importador OBJ sigue
+  leyendo geometría y normales, sin mapas MTL.
+
 - **Sombras proyectadas de la key light (`--no-shadows` para apagarlas):** los
   objetos flotaban sobre la rejilla porque nada ocluía la luz direccional.
   `shadows.rs` monta el volumen: un mapa `Depth32Float` de 1024² y un

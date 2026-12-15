@@ -35,6 +35,14 @@ struct SceneUniforms {
     // x = mapa activo, y = lado de un texel en coordenadas de textura,
     // z = holgura por la normal en metros, w = cuánto oscurece la sombra.
     shadow: vec4<f32>,
+    // x = metallic, y = roughness, z = emissive, w = ao
+    material: vec4<f32>,
+};
+
+struct OmniShadowUniforms {
+    mats: array<mat4x4<f32>, 24>,
+    // Por luz: x = habilitada, y = texel UV, z = bias normal, w = fuerza.
+    light_meta: array<vec4<f32>, 4>,
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
@@ -42,11 +50,15 @@ struct SceneUniforms {
 // ojos: la sombra no depende de la cámara.
 @group(1) @binding(0) var shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
+@group(1) @binding(2) var omni_shadow_map: texture_depth_2d_array;
+@group(1) @binding(3) var omni_shadow_sampler: sampler_comparison;
+@group(1) @binding(4) var<uniform> omni: OmniShadowUniforms;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
+    @location(3) material: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -57,6 +69,7 @@ struct VertexOutput {
     // NDC por ojo (xy/w antes del viewport): en estéreo side-by-side el
     // escissor no entra aquí, así que la viñeta se centra en cada ojo.
     @location(3) ndc: vec2<f32>,
+    @location(4) material: vec4<f32>,
 };
 
 // Viñeta de confort: en reposo (apertura 1) no toca nada; al cerrarse oscurece
@@ -102,16 +115,80 @@ fn shadow_factor(world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
     return mix(1.0, sum / 9.0, scene.shadow.w);
 }
 
+fn omni_face_index(dir: vec3<f32>) -> i32 {
+    let a = abs(dir);
+    if (a.x >= a.y && a.x >= a.z) {
+        return select(1, 0, dir.x >= 0.0);
+    }
+    if (a.y >= a.x && a.y >= a.z) {
+        return select(3, 2, dir.y >= 0.0);
+    }
+    return select(5, 4, dir.z >= 0.0);
+}
+
+fn omni_shadow_factor(li: i32, world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
+    let m = omni.light_meta[li];
+    if (m.x < 0.5) {
+        return 1.0;
+    }
+    let lp = scene.lights.pos[li].xyz;
+    let to_frag = world_pos - lp;
+    let face = omni_face_index(to_frag);
+    let idx = li * 6 + face;
+    let p = omni.mats[idx] * vec4<f32>(world_pos + n * m.z, 1.0);
+    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    if (any(uv < vec2<f32>(0.0, 0.0)) || any(uv > vec2<f32>(1.0, 1.0)) || p.z > 1.0 || p.w <= 0.0) {
+        return 1.0;
+    }
+    let t = m.y;
+    let layer = i32(1 + idx);
+    var sum = 0.0;
+    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+        for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+            sum = sum + textureSampleCompareLevel(
+                omni_shadow_map,
+                omni_shadow_sampler,
+                uv + vec2<f32>(f32(ox), f32(oy)) * t,
+                layer,
+                p.z,
+            );
+        }
+    }
+    return mix(1.0, sum / 9.0, m.w);
+}
+
 @vertex
 fn vs_main(model: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     out.world_pos = model.position;
     out.normal = normalize(model.normal);
     out.color = model.color;
+    out.material = model.material;
     out.clip_pos = scene.view_proj * vec4<f32>(model.position, 1.0);
     let w = select(-1.0e-6, out.clip_pos.w, abs(out.clip_pos.w) >= 1.0e-6);
     out.ndc = out.clip_pos.xy / w;
     return out;
+}
+
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * denom * denom, 1.0e-5);
+}
+
+fn geometry_schlick_ggx(n_dot_v: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = (r * r) / 8.0;
+    return n_dot_v / max(n_dot_v * (1.0 - k) + k, 1.0e-5);
+}
+
+fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
+    return geometry_schlick_ggx(n_dot_v, roughness) * geometry_schlick_ggx(n_dot_l, roughness);
 }
 
 @fragment
@@ -127,45 +204,60 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let light = normalize(scene.light_dir.xyz);
     let n = normalize(in.normal);
     let view_dir = normalize(scene.camera_pos.xyz - in.world_pos);
-    // Solo la key light se ocluye: el relleno, el ambiente, el rim y las
-    // puntuales editables siguen dando igual en sombra (v1 deliberado).
     let shadow = shadow_factor(in.world_pos, n);
+    // Material por vértice, con uniform global como multiplicador/base.
+    let metallic = clamp(in.material.x * (0.5 + scene.material.x), 0.0, 1.0);
+    let roughness = clamp(max(in.material.y, scene.material.y), 0.04, 1.0);
+    let emissive = max(in.material.z + scene.material.z, 0.0);
+    let ao = clamp(in.material.w * scene.material.w, 0.0, 1.0);
 
-    // Key light (Lambert) + luz de relleno fría desde el lado opuesto.
-    let ndotl = max(dot(n, light), 0.0);
-    let ambient = 0.14 + 0.10 * max(n.y, 0.0);
-    let diffuse = ndotl * 0.78 * shadow;
-    let fill_dir = normalize(vec3<f32>(-light.x, 0.35, -light.z));
-    let fill = max(dot(n, fill_dir), 0.0) * 0.22;
+    let f0 = mix(vec3<f32>(0.04), albedo, vec3<f32>(metallic));
+    let n_dot_v = max(dot(n, view_dir), 0.0);
 
-    // Especular Blinn-Phong con exponente dependiente del blend dimensional.
+    // Key light PBR (GGX + Smith + Schlick)
     let half_dir = normalize(light + view_dir);
-    let spec_power = 24.0 + 40.0 * clamp(scene.params.z, 0.0, 1.0);
-    let spec = pow(max(dot(n, half_dir), 0.0), spec_power) * 0.30 * shadow;
+    let n_dot_l = max(dot(n, light), 0.0);
+    let n_dot_h = max(dot(n, half_dir), 0.0);
+    let v_dot_h = max(dot(view_dir, half_dir), 0.0);
+    let ndf = distribution_ggx(n_dot_h, roughness);
+    let g = geometry_smith(n_dot_v, n_dot_l, roughness);
+    let f = fresnel_schlick(v_dot_h, f0);
+    let spec = (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 1.0e-5);
+    let k_s = f;
+    let k_d = (vec3<f32>(1.0) - k_s) * (1.0 - metallic);
+    let direct = (k_d * albedo / 3.14159265 + spec) * n_dot_l * 2.2 * shadow;
 
-    // Rim light: separa siluetas del fondo, especialmente útil en VR.
-    let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0) * 0.18;
+    let ambient = vec3<f32>(0.06 + 0.08 * max(n.y, 0.0)) * albedo * ao;
+    let fill_dir = normalize(vec3<f32>(-light.x, 0.35, -light.z));
+    let fill_ndl = max(dot(n, fill_dir), 0.0);
+    let fill = albedo * fill_ndl * 0.12;
 
-    var lit = albedo * (ambient + diffuse + fill) + vec3<f32>(spec + rim);
+    let rim = pow(1.0 - n_dot_v, 4.0) * (0.04 + 0.12 * (1.0 - roughness)) * (1.0 - metallic);
 
-    // Luces editables del documento: Lambert con caída cuadrática recortada al
-    // alcance. Las cuatro ranuras se recorren siempre —el bucle no depende de
-    // datos dinámicos— y una vacía aporta 0 porque su `color.w` es 0.
-    var point = vec3<f32>(0.0);
+    var lit = ambient + direct + fill + vec3<f32>(rim) + albedo * emissive;
+
+    // Luces editables del documento: difusa + especular PBR simple.
     for (var i: i32 = 0; i < 4; i = i + 1) {
         let reach = max(scene.lights.pos[i].w, 0.05);
         let to_light = scene.lights.pos[i].xyz - in.world_pos;
         let d = length(to_light);
-        let ndotp = max(dot(n, to_light / max(d, 1.0e-5)), 0.0);
+        let ldir = to_light / max(d, 1.0e-5);
+        let ndotp = max(dot(n, ldir), 0.0);
         let falloff = clamp(1.0 - d / reach, 0.0, 1.0);
-        point += scene.lights.color[i].rgb * ndotp * (falloff * falloff) *
-            scene.lights.color[i].w;
+        let attenuation = (falloff * falloff) * scene.lights.color[i].w;
+        let sh = omni_shadow_factor(i, in.world_pos, n);
+        let h = normalize(ldir + view_dir);
+        let ndh = max(dot(n, h), 0.0);
+        let vdh = max(dot(view_dir, h), 0.0);
+        let f_p = fresnel_schlick(vdh, f0);
+        let spec_p = (distribution_ggx(ndh, roughness) * geometry_smith(n_dot_v, ndotp, roughness) * f_p)
+            / max(4.0 * n_dot_v * ndotp, 1.0e-5);
+        let kd_p = (vec3<f32>(1.0) - f_p) * (1.0 - metallic);
+        let radiance = scene.lights.color[i].rgb * attenuation * sh;
+        lit += (kd_p * albedo / 3.14159265 + spec_p) * radiance * ndotp;
     }
-    lit += albedo * point;
 
     // Niebla de distancia exponencial suave para acentuar profundidad espacial.
-    // Su color coincide con el clear del frame, así que en present.wgsl se
-    // tone-mapea igual que el fondo: la distancia no cambia de tinte.
     let dist = length(scene.camera_pos.xyz - in.world_pos);
     let fog = clamp((dist - scene.fog.x) / max(scene.fog.y, 1.0), 0.0, scene.fog.z);
     let fog_color = vec3<f32>(0.004, 0.006, 0.012);

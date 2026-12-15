@@ -21,7 +21,7 @@ use crate::dimension::{hyper_scene, hypercube, DimensionConfig};
 use crate::mesh::{create_demo_scene, create_flat_scene, MeshVertex};
 use crate::png;
 use crate::scene::{SceneLight, MAX_SCENE_LIGHTS};
-use crate::shadows::{self, ShadowLight};
+use crate::shadows::{self, OmniJob, ShadowLight};
 use crate::xr::{Eye, StereoFrame};
 
 /// Shader único del preview estéreo / fondo de confort.
@@ -87,6 +87,15 @@ const _: () = assert!(std::mem::size_of::<LightSlots>() == 128);
 /// produciría una división casi nula en la atenuación.
 const MIN_LIGHT_RANGE: f32 = 0.05;
 
+fn mat4_to_cols(m: [f32; 16]) -> [[f32; 4]; 4] {
+    [
+        [m[0], m[1], m[2], m[3]],
+        [m[4], m[5], m[6], m[7]],
+        [m[8], m[9], m[10], m[11]],
+        [m[12], m[13], m[14], m[15]],
+    ]
+}
+
 /// Empieza las luces del documento en las ranuras fijas del uniform.
 ///
 /// Lo que pase de [`MAX_SCENE_LIGHTS`] se ignora en vez de desplazar las
@@ -130,9 +139,35 @@ pub struct SceneUniforms {
     /// x = mapa activo, y = lado de un texel en coordenadas de textura,
     /// z = holgura por la normal en metros, w = cuánto oscurece la sombra.
     pub shadow: [f32; 4],
+    /// x = metallic, y = roughness, z = emissive strength, w = ambient occlusion.
+    pub material: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<SceneUniforms>() == 352);
+const _: () = assert!(std::mem::size_of::<SceneUniforms>() == 368);
+
+/// Parámetros de sombras puntuales: 24 matrices (4 luces * 6 caras) y
+/// metadatos por luz. Uniform aparte para no inflar `SceneUniforms`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct OmniShadowUniforms {
+    pub mats: [[[f32; 4]; 4]; MAX_SCENE_LIGHTS * shadows::OMNI_FACES],
+    /// x = habilitada, y = texel UV, z = bias normal, w = fuerza.
+    pub light_meta: [[f32; 4]; MAX_SCENE_LIGHTS],
+}
+
+impl Default for OmniShadowUniforms {
+    fn default() -> Self {
+        Self {
+            mats: [[[0.0; 4]; 4]; MAX_SCENE_LIGHTS * shadows::OMNI_FACES],
+            light_meta: [[0.0; 4]; MAX_SCENE_LIGHTS],
+        }
+    }
+}
+
+const _: () = assert!(
+    std::mem::size_of::<OmniShadowUniforms>()
+        == (MAX_SCENE_LIGHTS * shadows::OMNI_FACES * 64) + (MAX_SCENE_LIGHTS * 16)
+);
 
 /// Uniforms del pase de presentación.
 #[repr(C)]
@@ -141,9 +176,18 @@ pub struct PresentUniforms {
     pub resolution: [f32; 2],
     pub time: f32,
     pub exposure: f32,
+    pub bloom: f32,
+    pub _pad: [f32; 3],
 }
 
-const _: () = assert!(std::mem::size_of::<PresentUniforms>() == 16);
+const _: () = assert!(std::mem::size_of::<PresentUniforms>() == 32);
+
+/// Ajustes del pase final de presentación.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresentSettings {
+    pub exposure: f32,
+    pub bloom: f32,
+}
 
 /// Cabecera empaquetada en páginas de geometría de mallas transmitidas.
 #[repr(C)]
@@ -806,6 +850,20 @@ pub struct Renderer {
     shadow_casters: u32,
     /// Interruptor del host (`--no-shadows`), independiente de la geometría.
     shadows_on: bool,
+    /// Layout del grupo 0 de escena/shadow, guardado para crear bind groups
+    /// por job de sombra puntual.
+    bgl_3d: wgpu::BindGroupLayout,
+    #[allow(dead_code)]
+    omni_shadow_texture: wgpu::Texture,
+    #[allow(dead_code)]
+    omni_shadow_sampler: wgpu::Sampler,
+    omni_shadow_buffer: wgpu::Buffer,
+    pipeline_omni_shadow: wgpu::RenderPipeline,
+    omni_jobs: Vec<OmniJob>,
+    omni_job_signature: u64,
+    omni_layer_views: Vec<wgpu::TextureView>,
+    omni_job_buffers: Vec<wgpu::Buffer>,
+    omni_job_bind_groups: Vec<wgpu::BindGroup>,
 }
 
 impl Renderer {
@@ -952,6 +1010,40 @@ impl Renderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
+
+        let omni_shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tlaxtrelom.omni.shadow"),
+            size: wgpu::Extent3d {
+                width: shadows::OMNI_TEXELS,
+                height: shadows::OMNI_TEXELS,
+                depth_or_array_layers: shadows::OMNI_LAYERS,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let omni_shadow_view = omni_shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("tlaxtrelom.omni.shadow.array"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let omni_shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("tlaxtrelom.omni.shadow.sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let omni_shadow_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tlaxtrelom.omni.shadow.uniforms"),
+            size: std::mem::size_of::<OmniShadowUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let bgl_shadow_map = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tlaxtrelom.shadow.bgl"),
             entries: &[
@@ -971,6 +1063,32 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let bind_group_shadow_map = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -984,6 +1102,18 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&omni_shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&omni_shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: omni_shadow_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -1047,6 +1177,12 @@ impl Renderer {
                     offset: 24,
                     shader_location: 2,
                     format: wgpu::VertexFormat::Float32x3,
+                },
+                // Material: metallic, roughness, emissive, ao
+                wgpu::VertexAttribute {
+                    offset: 36,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x4,
                 },
             ],
         };
@@ -1123,7 +1259,7 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader_shadow,
                 entry_point: Some("vs_main"),
-                buffers: &[vertex_layout_3d],
+                buffers: std::slice::from_ref(&vertex_layout_3d),
                 compilation_options: Default::default(),
             },
             // Sin `fragment`: este pase no escribe color, solo profundidad.
@@ -1149,6 +1285,49 @@ impl Renderer {
             multiview: None,
             cache: None,
         });
+
+        let pipeline_omni_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tlaxtrelom.pipeline_omni_shadow"),
+            layout: Some(&layout_shadow),
+            vertex: wgpu::VertexState {
+                module: &shader_shadow,
+                entry_point: Some("vs_main"),
+                buffers: std::slice::from_ref(&vertex_layout_3d),
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let mut omni_layer_views = Vec::with_capacity(shadows::OMNI_LAYERS as usize);
+        for layer in 0..shadows::OMNI_LAYERS {
+            omni_layer_views.push(
+                omni_shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("tlaxtrelom.omni.shadow.layer"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                }),
+            );
+        }
 
         // ── 3. Pase de presentación: tonemap del HDR offscreen ───────────────
         let shader_present = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1360,6 +1539,16 @@ impl Renderer {
             pipeline_shadow,
             shadow: None,
             shadows_on: true,
+            bgl_3d,
+            omni_shadow_texture,
+            omni_shadow_sampler,
+            omni_shadow_buffer,
+            pipeline_omni_shadow,
+            omni_jobs: Vec::new(),
+            omni_job_signature: 0,
+            omni_layer_views,
+            omni_job_buffers: Vec::new(),
+            omni_job_bind_groups: Vec::new(),
         }
     }
 
@@ -1368,6 +1557,83 @@ impl Renderer {
     /// en los uniforms de ambos ojos.
     pub fn set_lights(&mut self, lights: &[SceneLight]) {
         self.lights = pack_lights(lights);
+    }
+
+    /// Actualiza mapas de sombra puntuales. Se llama al hornear, no por frame.
+    pub fn update_omni_shadows(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        lights: &[SceneLight],
+        casters: &[shadows::ShadowSphere],
+    ) {
+        let mut uniforms = OmniShadowUniforms::default();
+        let mut sig: u64 = 0xcbf29ce484222325;
+        let hash_f32 = |v: f32, sig: &mut u64| {
+            *sig ^= v.to_bits() as u64;
+            *sig = sig.wrapping_mul(0x100000001b3);
+        };
+        for (li, light) in lights.iter().take(MAX_SCENE_LIGHTS).enumerate() {
+            let enabled = self.shadows_on && light.range.is_finite() && light.range > 0.05;
+            uniforms.light_meta[li] = [
+                if enabled { 1.0 } else { 0.0 },
+                shadows::omni_texel(),
+                shadows::SHADOW_NORMAL_BIAS * 0.5,
+                1.0,
+            ];
+            for face in 0..shadows::OMNI_FACES {
+                let m = shadows::omni_face_view_projection(light.position, face, light.range);
+                uniforms.mats[li * shadows::OMNI_FACES + face] = mat4_to_cols(m);
+                for f in m {
+                    hash_f32(f, &mut sig);
+                }
+            }
+            for f in light
+                .position
+                .iter()
+                .chain(light.color.iter())
+                .chain(std::iter::once(&light.range))
+            {
+                hash_f32(*f, &mut sig);
+            }
+        }
+        for s in casters.iter().take(shadows::OMNI_MAX_CASTERS) {
+            for f in s.center.iter().chain(std::iter::once(&s.radius)) {
+                hash_f32(*f, &mut sig);
+            }
+        }
+        hash_f32(if self.shadows_on { 1.0 } else { 0.0 }, &mut sig);
+        queue.write_buffer(&self.omni_shadow_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        let jobs = shadows::omni_jobs(lights, casters);
+        let rebuild =
+            sig != self.omni_job_signature || self.omni_job_bind_groups.len() != jobs.len();
+        if rebuild {
+            self.omni_job_buffers.clear();
+            self.omni_job_bind_groups.clear();
+            for job in &jobs {
+                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tlaxtrelom.omni.job.uniform"),
+                    contents: bytemuck::bytes_of(&SceneUniforms {
+                        view_proj: job.view_proj,
+                        ..SceneUniforms::default()
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tlaxtrelom.omni.job.bind"),
+                    layout: &self.bgl_3d,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buf.as_entire_binding(),
+                    }],
+                });
+                self.omni_job_buffers.push(buf);
+                self.omni_job_bind_groups.push(bg);
+            }
+            self.omni_job_signature = sig;
+        }
+        self.omni_jobs = jobs;
     }
 
     /// Activa o apaga el pase de sombras (flag `--no-shadows` del host). Apagar
@@ -1384,13 +1650,13 @@ impl Renderer {
     pub fn update(
         &mut self,
         queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
+        size: [u32; 2],
         time: f32,
         frame: &StereoFrame,
         dimension: DimensionConfig,
+        present: PresentSettings,
     ) {
-        let resolution = [width.max(1) as f32, height.max(1) as f32];
+        let resolution = [size[0].max(1) as f32, size[1].max(1) as f32];
         let fov = if frame.left.view_proj[5].is_finite() && frame.left.view_proj[5] > 1e-6 {
             2.0 * (1.0 / frame.left.view_proj[5]).atan()
         } else {
@@ -1442,6 +1708,7 @@ impl Renderer {
             volume.normal_bias,
             volume.strength,
         ];
+        let material = [0.0f32, 0.55f32, 0.0f32, 1.0f32]; // metallic, roughness, emissive, ao
 
         if frame.stereo {
             write_globals(
@@ -1481,6 +1748,7 @@ impl Renderer {
                 lights: self.lights,
                 shadow_vp,
                 shadow: shadow_ctrl,
+                material,
             };
             let right_scene = SceneUniforms {
                 view_proj: frame.right.view_proj,
@@ -1492,6 +1760,7 @@ impl Renderer {
                 lights: self.lights,
                 shadow_vp,
                 shadow: shadow_ctrl,
+                material,
             };
             queue.write_buffer(&self.scene_buffers[0], 0, bytemuck::bytes_of(&left_scene));
             queue.write_buffer(&self.scene_buffers[1], 0, bytemuck::bytes_of(&right_scene));
@@ -1518,6 +1787,7 @@ impl Renderer {
                 lights: self.lights,
                 shadow_vp,
                 shadow: shadow_ctrl,
+                material,
             };
             queue.write_buffer(&self.scene_buffers[0], 0, bytemuck::bytes_of(&mono_scene));
             queue.write_buffer(&self.scene_buffers[1], 0, bytemuck::bytes_of(&mono_scene));
@@ -1540,9 +1810,11 @@ impl Renderer {
             &self.present_buffer,
             0,
             bytemuck::bytes_of(&PresentUniforms {
-                resolution: [width.max(1) as f32, height.max(1) as f32],
+                resolution,
                 time,
-                exposure: HDR_EXPOSURE,
+                exposure: present.exposure,
+                bloom: present.bloom,
+                _pad: [0.0; 3],
             }),
         );
     }
@@ -1599,36 +1871,77 @@ impl Renderer {
     /// C++; los politopos N-D y la escena plana quedan fuera a propósito, porque
     /// no ocupan espacio de mundo.
     fn draw_shadow(&self, encoder: &mut wgpu::CommandEncoder, flat: bool) {
-        if self.shadow.is_none() || flat || self.shadow_casters == 0 {
+        if flat || self.shadow_casters == 0 {
             return;
         }
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("tlaxtrelom.shadow"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.shadow_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
+        if self.shadow.is_some() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tlaxtrelom.shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
                 }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        pass.set_pipeline(&self.pipeline_shadow);
-        pass.set_bind_group(0, &self.bind_group_shadow, &[]);
-        pass.set_vertex_buffer(0, self.scene_vertex_buffer.slice(..));
-        pass.set_index_buffer(self.scene_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..self.shadow_casters, 0, 0..1);
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.pipeline_shadow);
+            pass.set_bind_group(0, &self.bind_group_shadow, &[]);
+            pass.set_vertex_buffer(0, self.scene_vertex_buffer.slice(..));
+            pass.set_index_buffer(self.scene_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..self.shadow_casters, 0, 0..1);
 
-        if self.streamed_index_count > 0 {
-            pass.set_vertex_buffer(0, self.streamed_vertex_buffer.slice(..));
-            pass.set_index_buffer(
-                self.streamed_index_buffer.slice(..),
-                wgpu::IndexFormat::Uint16,
-            );
-            pass.draw_indexed(0..self.streamed_index_count, 0, 0..1);
+            if self.streamed_index_count > 0 {
+                pass.set_vertex_buffer(0, self.streamed_vertex_buffer.slice(..));
+                pass.set_index_buffer(
+                    self.streamed_index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint16,
+                );
+                pass.draw_indexed(0..self.streamed_index_count, 0, 0..1);
+            }
+        }
+
+        if !self.shadows_on {
+            return;
+        }
+        for (i, job) in self.omni_jobs.iter().enumerate() {
+            let Some(view) = self.omni_layer_views.get(job.layer() as usize) else {
+                continue;
+            };
+            let Some(bg) = self.omni_job_bind_groups.get(i) else {
+                continue;
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tlaxtrelom.omni.shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.pipeline_omni_shadow);
+            pass.set_bind_group(0, bg, &[]);
+            pass.set_vertex_buffer(0, self.scene_vertex_buffer.slice(..));
+            pass.set_index_buffer(self.scene_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..self.shadow_casters, 0, 0..1);
+            if self.streamed_index_count > 0 {
+                pass.set_vertex_buffer(0, self.streamed_vertex_buffer.slice(..));
+                pass.set_index_buffer(
+                    self.streamed_index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint16,
+                );
+                pass.draw_indexed(0..self.streamed_index_count, 0, 0..1);
+            }
         }
     }
 
@@ -1950,16 +2263,17 @@ mod tests {
 
     #[test]
     fn scene_uniforms_layout_is_stable() {
-        assert_eq!(std::mem::size_of::<SceneUniforms>(), 352);
+        assert_eq!(std::mem::size_of::<SceneUniforms>(), 368);
         assert_eq!(std::mem::align_of::<SceneUniforms>(), 4);
         // El offset de `lights` debe coincidir con el del struct WGSL: 144 B de
         // los campos anteriores, y `LightSlots` pide alineación de 16 en GPU.
         assert_eq!(std::mem::offset_of!(SceneUniforms, lights), 144);
         assert_eq!(std::mem::size_of::<LightSlots>(), 128);
         // La matriz de la key light va justo detrás de las ranuras y el control
-        // de PCF al final, cerrando el uniform en 352 B.
+        // de PCF al final, cerrando el uniform en 368 B con material.
         assert_eq!(std::mem::offset_of!(SceneUniforms, shadow_vp), 272);
         assert_eq!(std::mem::offset_of!(SceneUniforms, shadow), 336);
+        assert_eq!(std::mem::offset_of!(SceneUniforms, material), 352);
     }
 
     /// El pase de sombras comparte el uniform de la escena y solo lee
@@ -2002,7 +2316,7 @@ mod tests {
 
     #[test]
     fn present_uniforms_layout_is_stable() {
-        assert_eq!(std::mem::size_of::<PresentUniforms>(), 16);
+        assert_eq!(std::mem::size_of::<PresentUniforms>(), 32);
         assert_eq!(std::mem::align_of::<PresentUniforms>(), 4);
     }
 
@@ -2213,11 +2527,14 @@ mod tests {
         frame.comfort_aperture = comfort_aperture;
         renderer.update(
             &queue,
-            size,
-            size,
+            [size, size],
             0.0,
             &frame,
             crate::dimension::DimensionConfig::default(),
+            PresentSettings {
+                exposure: HDR_EXPOSURE,
+                bloom: 0.35,
+            },
         );
 
         let hdr = HdrFrame {
@@ -2460,16 +2777,8 @@ mod tests {
     #[test]
     fn mesh_page_roundtrip() {
         let vertices = [
-            MeshVertex {
-                position: [0.0, 1.0, 2.0],
-                normal: [0.0, 1.0, 0.0],
-                color: [1.0, 0.5, 0.2],
-            },
-            MeshVertex {
-                position: [1.0, 0.0, 2.0],
-                normal: [0.0, 1.0, 0.0],
-                color: [0.2, 0.8, 1.0],
-            },
+            MeshVertex::new([0.0, 1.0, 2.0], [0.0, 1.0, 0.0], [1.0, 0.5, 0.2]),
+            MeshVertex::new([1.0, 0.0, 2.0], [0.0, 1.0, 0.0], [0.2, 0.8, 1.0]),
         ];
         let indices = [0u16, 1u16];
         let bytes = create_mesh_page(&vertices, &indices);

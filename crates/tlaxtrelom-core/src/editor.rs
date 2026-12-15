@@ -72,6 +72,10 @@ pub enum NumField {
     Scale,
     RotYaw,
     RotPitch,
+    Metallic,
+    Roughness,
+    Emissive,
+    Ao,
 }
 
 impl NumField {
@@ -83,7 +87,11 @@ impl NumField {
             NumField::PosZ => NumField::Scale,
             NumField::Scale => NumField::RotYaw,
             NumField::RotYaw => NumField::RotPitch,
-            NumField::RotPitch => NumField::PosX,
+            NumField::RotPitch => NumField::Metallic,
+            NumField::Metallic => NumField::Roughness,
+            NumField::Roughness => NumField::Emissive,
+            NumField::Emissive => NumField::Ao,
+            NumField::Ao => NumField::PosX,
         }
     }
 
@@ -96,6 +104,10 @@ impl NumField {
             NumField::Scale => "escala",
             NumField::RotYaw => "guiñada",
             NumField::RotPitch => "cabeceo",
+            NumField::Metallic => "metallic",
+            NumField::Roughness => "roughness",
+            NumField::Emissive => "emissive",
+            NumField::Ao => "ao",
         }
     }
 }
@@ -461,6 +473,7 @@ impl Editor {
             scale: [1.0; 3],
             color: brush_color(self.brush),
             mesh_index: 0,
+            material: crate::scene::DEFAULT_OBJECT_MATERIAL,
         });
         self.selected = vec![idx];
         self.dirty = true;
@@ -487,6 +500,7 @@ impl Editor {
             scale: [1.0; 3],
             color: brush_color(PrimitiveKind::Mesh),
             mesh_index,
+            material: crate::scene::DEFAULT_OBJECT_MATERIAL,
         });
         cand.validate()?;
         // Comprueba el presupuesto global horneando el candidato: si no cabe,
@@ -526,6 +540,7 @@ impl Editor {
             scale: [DEFAULT_LIGHT_RANGE; 3],
             color: brush_color(PrimitiveKind::Light),
             mesh_index: 0,
+            material: crate::scene::DEFAULT_OBJECT_MATERIAL,
         });
         cand.validate()?;
         cand.bake(&[])?;
@@ -707,6 +722,10 @@ impl Editor {
                 NumField::Scale => o.scale = [v; 3],
                 NumField::RotYaw => o.rotation[1] = v,
                 NumField::RotPitch => o.rotation[0] = v,
+                NumField::Metallic => o.material[0] = v,
+                NumField::Roughness => o.material[1] = v,
+                NumField::Emissive => o.material[2] = v,
+                NumField::Ao => o.material[3] = v,
             }
         }
         if self
@@ -970,6 +989,7 @@ mod tests {
             scale: [1.0; 3],
             color: [0.5; 3],
             mesh_index: 0,
+            material: crate::scene::DEFAULT_OBJECT_MATERIAL,
         }
     }
 
@@ -1460,7 +1480,7 @@ mod tests {
                 Some(NumField::Scale),
                 Some(NumField::RotYaw),
                 Some(NumField::RotPitch),
-                Some(NumField::PosX), // envuelve
+                Some(NumField::Metallic),
             ]
         );
     }
@@ -1786,5 +1806,50 @@ mod tests {
             casters, base_casters,
             "el rango de proyectadores tampoco depende del alcance"
         );
+    }
+
+    #[test]
+    fn numeric_material_fields_apply_to_selection() {
+        let mut e = editor(2);
+        e.toggle_selected(0);
+        e.toggle_selected(1);
+        // Avanza a Metallic
+        for _ in 0..6 {
+            e.begin_numeric();
+        }
+        assert_eq!(e.begin_numeric(), Some(NumField::Metallic));
+        e.numeric_input('1');
+        assert!(e.numeric_commit());
+        // Roughness
+        for _ in 0..7 {
+            e.begin_numeric();
+        }
+        assert_eq!(e.begin_numeric(), Some(NumField::Roughness));
+        for c in "0.2".chars() {
+            e.numeric_input(c);
+        }
+        assert!(e.numeric_commit());
+        // Emissive
+        for _ in 0..8 {
+            e.begin_numeric();
+        }
+        assert_eq!(e.begin_numeric(), Some(NumField::Emissive));
+        e.numeric_input('3');
+        assert!(e.numeric_commit());
+        // AO
+        for _ in 0..9 {
+            e.begin_numeric();
+        }
+        assert_eq!(e.begin_numeric(), Some(NumField::Ao));
+        for c in "0.5".chars() {
+            e.numeric_input(c);
+        }
+        assert!(e.numeric_commit());
+        for obj in &e.doc().objects {
+            assert!((obj.material[0] - 1.0).abs() < 1e-6);
+            assert!((obj.material[1] - 0.2).abs() < 1e-6);
+            assert!((obj.material[2] - 3.0).abs() < 1e-6);
+            assert!((obj.material[3] - 0.5).abs() < 1e-6);
+        }
     }
 }

@@ -164,6 +164,9 @@ impl Engine {
             // Las luces del archivo también entran: sin esto una escena
             // guardada con `L` se vería a oscuras hasta la primera edición.
             renderer.set_lights(&doc.lights());
+            let casters =
+                doc.caster_spheres([0.0, 1.7, 0.0], tlaxtrelom_core::shadows::OMNI_MAX_CASTERS);
+            renderer.update_omni_shadows(&gpu.device, &gpu.queue, &doc.lights(), &casters);
             eprintln!(
                 "[tlaxtrelom] escena cargada: {} objetos, digest {:016x}{}",
                 doc.objects.len(),
@@ -391,11 +394,14 @@ impl Engine {
         let dimension = self.cfg.dimension.animated(self.elapsed.as_secs_f32());
         self.renderer.update(
             &self.gpu.queue,
-            width,
-            height,
+            [width, height],
             self.elapsed.as_secs_f32(),
             &stereo,
             dimension,
+            tlaxtrelom_core::renderer::PresentSettings {
+                exposure: self.cfg.exposure,
+                bloom: self.cfg.bloom,
+            },
         );
         let surface_recovered = self.render(stereo.stereo)?;
 
@@ -569,6 +575,16 @@ impl Engine {
                 // reenvían en cada rehornado (crear/borrar/mover/escalar).
                 let lights = editor.doc().lights();
                 self.renderer.set_lights(&lights);
+                let cam = self.world.player.position;
+                let casters = editor
+                    .doc()
+                    .caster_spheres(cam, tlaxtrelom_core::shadows::OMNI_MAX_CASTERS);
+                self.renderer.update_omni_shadows(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    &lights,
+                    &casters,
+                );
             }
             Err(err) => eprintln!("[tlaxtrelom] aviso: edición no horneable: {err}"),
         }

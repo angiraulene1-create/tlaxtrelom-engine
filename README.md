@@ -142,9 +142,9 @@ cualquier otro flag es un error duro, nunca un *silent ignore*.
 | Flag | Qué hace |
 |---|---|
 | `--windowed` / `--stereo` / `--headless` / `--selftest` | modo de ejecución (ventana, estéreo side-by-side, sin GPU) |
-| `--scene <archivo>` | carga una escena `.tlxscene` en la ventana (formato TLXSC, ver `docs/`) |
+| `--scene <archivo>` | carga una escena `.tlxscene` en la ventana (formato TLXSC v3; acepta v2, ver `docs/`) |
 | `--import <archivo.obj>` | importa una malla Wavefront como objeto editable del documento (requiere `--edit`) |
-| `--edit` | editor de escenas con gizmos 3D visibles (barras RGB por eje; hub amarillo/cian/blanco según modo): `Tab`/click-derecho seleccionar, **Shift+click** añade/quita del grupo, `G` selecciona todo, arrastrar con click-derecho mueve la selección entera, `1/2/3` mover/rotar/escalar, `B` pincel, `N` crear, `C` copiar, `V` pegar, `X` borrar, `Z` undo, `Y` redo, `T` entrada numérica (dígitos + `Enter` aplica el valor absoluto a la selección, `Esc` cancela; el campo y el texto se leen en el título de la ventana), `M` guardar como (se escribe la ruta destino en el título, `Enter` salva ahí y `Esc` cancela; con un modal abierto la locomoción WASD se silencia), `I` importar `.obj` (el mismo modal, pero la ruta tecleada es una fuente que `Enter` añade como objeto), `L` luz puntual (tope de 4; su escala es el alcance y se ve como un cubito emisivo), `O` guardar (usa la última ruta de `--scene` o de `M`); con ruta inexistente arranca escena nueva |
+| `--edit` | editor de escenas con gizmos 3D visibles (barras RGB por eje; hub amarillo/cian/blanco según modo): `Tab`/click-derecho seleccionar, **Shift+click** añade/quita del grupo, `G` selecciona todo, arrastrar con click-derecho mueve la selección entera, `1/2/3` mover/rotar/escalar, `B` pincel, `N` crear, `C` copiar, `V` pegar, `X` borrar, `Z` undo, `Y` redo, `T` entrada numérica (dígitos + `Enter` aplica el valor absoluto a la selección, `Esc` cancela; recorre posición, rotación, escala y material PBR por objeto: `metallic`, `roughness`, `emissive`, `ao`; el campo y el texto se leen en el título de la ventana), `M` guardar como (se escribe la ruta destino en el título, `Enter` salva ahí y `Esc` cancela; con un modal abierto la locomoción WASD se silencia), `I` importar `.obj` (el mismo modal, pero la ruta tecleada es una fuente que `Enter` añade como objeto), `L` luz puntual (tope de 4; su escala es el alcance y se ve como un cubito emisivo), `O` guardar (usa la última ruta de `--scene` o de `M`); con ruta inexistente arranca escena nueva |
 | `--screenshot <png>` | dibuja dos frames, vuelca la ventana a PNG y termina; en caliente `F2` guarda `captura-<frame>.png` (codificador propio, RGBA8 determinista; requiere ventana) |
 | `--sim-hz <Hz>` | frecuencia de simulación [30, 480] (120) |
 | `--fps <Hz>` | tasa objetivo de presentación (120) |
@@ -159,6 +159,8 @@ cualquier otro flag es un error duro, nunca un *silent ignore*.
 | `--dimension-focal <f>` | distancia focal N-D [0.1, 1000] (6.0) |
 | `--msaa <n>` | muestras MSAA {1, 2, 4} (1) |
 | `--no-shadows` | apaga la sombra proyectada de la key light (va encendida: un pase de depth 1024² + PCF 3×3; no existe en `2d`) |
+| `--exposure <f>` | exposición HDR [0.05, 8.0] (1.0) |
+| `--bloom <f>` | intensidad de bloom [0.0, 2.0] (0.35; 0 desactiva) |
 | `--fulldive` | activa la pila FullDive (viene desactivada: es un complemento experimental) |
 | `--no-fulldive` | apaga FullDive aunque esté el mock o un replay cargado |
 | `--secure` | exige confianza ≥ 0.75 para acciones discretas |
@@ -183,13 +185,18 @@ Ver [Tlaxtrelom IR](docs/03-tlaxtrelom-ir.md).
 
 - Runtime Rust con ventana, estéreo, recuperación de superficie, telemetría y
   selftest determinista.
-- Render en tres pases: depth de la key light a un mapa `Depth32Float` de 1024²,
+- Render HDR en tres pases: depth de la key light a un mapa `Depth32Float` de 1024²,
   escena a un target HDR lineal (`Rgba16Float`, con caída a `Rgba32Float` y a 8
-  bits) y presentación con exposición, tonemap ACES y dither
-  (`shaders/present.wgsl`). La **sombra proyectada** la arma `shadows.rs`: un
+  bits) y presentación con exposición configurable (`--exposure`), bloom
+  configurable (`--bloom`), tonemap ACES y dither (`shaders/present.wgsl`). La
+  **sombra direccional** la arma `shadows.rs`: un
   volumen ortográfico de 40 m que sigue a la cámara pero ancla su rejilla al
   mundo (sin *shimmer* al andar), y el receptor la consulta con PCF 3×3 y
-  *normal offset* en `scene3d.wgsl`. Se omite en `2d` y con `--no-shadows`. La **viñeta de confort** vive en el pase de
+  *normal offset* en `scene3d.wgsl`. Las luces puntuales editables también
+  proyectan sombras con seis caras por luz, hasta 25 m y 128 oclusores por
+  actualización. La sombra direccional se puede apagar con `--no-shadows`.
+  La iluminación usa PBR GGX con parámetros `metallic`, `roughness`, `emissive`
+  y `ao` por objeto, editables mediante `T`. La **viñeta de confort** vive en el pase de
   escena: `XrSession::begin_frame` la calcula con `ComfortVignette` (velocidad
   angular desenvuelta), la viaja en `StereoFrame::comfort_aperture` y
   `scene3d.wgsl` la aplica por ojo desde el uniform `scene.comfort.x` — 1.0 en
@@ -197,6 +204,9 @@ Ver [Tlaxtrelom IR](docs/03-tlaxtrelom-ir.md).
   El MSAA vive en el target HDR; `present.wgsl` es un triángulo fullscreen sin
   geometría. El estéreo es **un pase de escena con un draw recortado por ojo**
   (side-by-side), no multiview (`multiview: None`).
+- **Formato de escenas:** TLXSC v3 guarda material PBR por objeto y vértice;
+  el lector acepta v2 y asigna materiales por defecto a esos registros. El
+  digest FNV-1a detecta corrupción, pero no es una firma criptográfica.
 - Proyección dimensional N-D (`--dimension {2d,2.5d,3d,3.5d,4d,4.5d,5d}`) con blend
   de ejes extra en el vertex stage. `3.5d` es una **mezcla ortográfica↔de
   perspectiva** en la cámara XR (profundidad parcial sin punto de fuga fuerte),

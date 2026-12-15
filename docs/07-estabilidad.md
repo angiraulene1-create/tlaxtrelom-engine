@@ -41,6 +41,10 @@ No significa "nunca falla". Significa:
 | El rebase (umbral de 1024 m) pliega X/Z al anclaje y no toca el eje Y por debajo del umbral | `REBASE_THRESHOLD`, `rebase()` |
 | La integridad de la escena depende del anclaje | `World::digest()` hashea el anclaje |
 | Integridad del pipeline HDR: MSAA se negocia contra el target HDR, no contra el swapchain; tonemap ACES solo en el pase de presentación | `renderer.rs`, `shaders/present.wgsl` |
+| Exposición y bloom son finitos y están limitados antes de crear la GPU | `Config::validate`, `--exposure`, `--bloom` |
+| Los materiales PBR guardados se validan por campo y el shader limita sus valores | `SceneObject::validate`, `scene3d.wgsl` |
+| TLXSC v3 añade material sin perder lectura de v2 | `scene.rs`, `python/tlaxtrelom_tools/scene.py` |
+| Las sombras puntuales tienen un presupuesto fijo: cuatro luces, seis caras por foco, 25 m de alcance y hasta 128 oclusores por actualización | `shadows.rs`, `Renderer::update_omni_shadows` |
 | Degradación de formato documentada: `Rgba16Float` → `Rgba32Float` → 8 bits si el adaptador no acepta lo anterior | `renderer.rs` |
 | Frustum culling con vista neutral (perspectiva de 90°) | `View::neutral()` (antes `View::identity()`) |
 | La isla rechaza assets cocinados `TLXG` v1; el formato vigente es v2 (origen y LOD en `double`) | `ERR_FORMAT`, `cook_asset.cpp` |
@@ -119,6 +123,8 @@ breakpoint o una suspensión del portátil no produce una cascada de ticks.
 | Presupuesto Lua por defecto | 50 000 instrucciones / 16 MiB | `Runtime.new` |
 | Acciones discretas | 16 bits | `gate::MAX_ACTIONS` |
 | Páginas listas de geometría | configurable | `TlaxtrelomGeoConfig` |
+| Materiales de escena | metallic/roughness/AO [0, 1], emissive [0, 16] | TLXSC y `SceneObject::validate` |
+| Caras de sombra puntual | 24 capas potenciales de trabajo | `OMNI_FACES × MAX_SCENE_LIGHTS` |
 
 Los límites son parte del contrato: subirlos exige revisar el peor caso de
 latencia, no solo el caso feliz.
@@ -224,6 +230,11 @@ hardware real.
 
 ## 9. Deuda conocida
 
+- Los materiales PBR son parámetros por objeto/vértice; el importador OBJ no
+  carga mapas de textura ni materiales MTL. El bloom usa un muestreo en el pase
+  de presentación y su coste crece con la resolución.
+- `--no-shadows` desactiva la sombra de la key light. Las sombras de luces
+  puntuales se administran aparte y respetan los límites de `shadows.rs`.
 - CI sin GPU: los pases HDR y de presentación (`present.wgsl`, tonemap ACES,
   MSAA contra target HDR) solo se prueban en hardware local, bajo
   `cargo test -- --ignored`.

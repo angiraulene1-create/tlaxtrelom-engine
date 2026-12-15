@@ -42,9 +42,9 @@ def _reseal(blob: bytearray) -> bytes:
 def triangle_mesh() -> ImportedMesh:
     return ImportedMesh(
         vertices=[
-            ((-1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0)),
-            ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0)),
-            ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0)),
+            ((-1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0), (0.0,0.55,0.0,1.0)),
+            ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0), (0.0,0.55,0.0,1.0)),
+            ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0), (0.0,0.55,0.0,1.0)),
         ],
         indices=[0, 1, 2],
     )
@@ -121,7 +121,7 @@ class TestScene(unittest.TestCase):
         # `scene::tests::golden_import_fixture_matches_python_tool`.
         doc = import_fixture_scene()
         self.assertEqual(doc.digest(), GOLDEN_IMPORT_DIGEST)
-        self.assertEqual(len(doc.to_bytes()), 188)
+        self.assertEqual(len(doc.to_bytes()), 252)
         self.assertEqual(load(doc.to_bytes()).to_bytes(), doc.to_bytes())
 
     def test_mesh_table_round_trip(self):

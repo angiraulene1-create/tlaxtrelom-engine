@@ -9,26 +9,38 @@
 
 use bytemuck::{Pod, Zeroable};
 
-/// Vértice estándar para mallas con normales y color por vértice.
+/// Vértice estándar para mallas con normales, color y material PBR.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct MeshVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub color: [f32; 3],
+    /// x = metallic, y = roughness, z = emissive, w = ao.
+    pub material: [f32; 4],
 }
 
 impl MeshVertex {
     pub const fn new(position: [f32; 3], normal: [f32; 3], color: [f32; 3]) -> Self {
+        Self::with_material(position, normal, color, [0.0, 0.55, 0.0, 1.0])
+    }
+
+    pub const fn with_material(
+        position: [f32; 3],
+        normal: [f32; 3],
+        color: [f32; 3],
+        material: [f32; 4],
+    ) -> Self {
         Self {
             position,
             normal,
             color,
+            material,
         }
     }
 }
 
-const _: () = assert!(std::mem::size_of::<MeshVertex>() == 36);
+const _: () = assert!(std::mem::size_of::<MeshVertex>() == 52);
 
 /// Añade un quad en el plano XY (normal +Z). Se usa para la escena 2D.
 pub fn push_quad_xy(
@@ -587,8 +599,9 @@ mod tests {
 
     #[test]
     fn vertex_layout_is_shader_compatible() {
-        assert_eq!(std::mem::size_of::<MeshVertex>(), 36);
+        assert_eq!(std::mem::size_of::<MeshVertex>(), 52);
         assert_eq!(std::mem::align_of::<MeshVertex>(), 4);
+        assert_eq!(std::mem::offset_of!(MeshVertex, material), 36);
     }
 
     #[test]

@@ -22,20 +22,16 @@ use crate::mesh::{
     push_box, push_cone_solid, push_cylinder, push_disc_xy, push_quad_xy, push_tri, push_uv_sphere,
     MeshVertex,
 };
+use crate::shadows::ShadowSphere;
 
 /// Magic `TLXS` en LE: documento de escena del editor.
 pub const TLXSC_MAGIC: u32 = 0x5358_4c54;
 /// Versión del formato. Un cambio de layout exige subir este número.
 ///
 /// 2 añade la tabla de mallas importadas tras los registros de objetos y usa 2
-/// de los 3 bytes reservados del registro como `mesh_index`. El registro sigue
-/// midiendo 52 B; una escena sin mallas difiere de v1 solo en este campo.
-///
-/// Las luces no suben la versión: ocupan el `kind` nuevo 8 dentro del mismo
-/// registro, así que un archivo v2 sin luces es idéntico byte a byte al de
-/// siempre y los lectores viejos las rechazan por `kind` inválido (nunca las
-/// interpretan mal).
-pub const TLXSC_VERSION: u16 = 2;
+/// de los 3 bytes reservados del registro como `mesh_index`.
+/// 3 añade material PBR por objeto al registro (68 B). v2 se carga por compatibilidad.
+pub const TLXSC_VERSION: u16 = 3;
 /// Tope de objetos por documento: con 16 B por objeto el archivo completo
 /// queda acotado y `bake` no puede crecer sin límite.
 pub const MAX_SCENE_OBJECTS: usize = 4096;
@@ -121,7 +117,9 @@ pub const CURVE_SEGMENTS: u16 = 24;
 pub const MAX_SCENE_LIGHTS: usize = 4;
 
 /// Arista del cubo marcador que `bake` dibuja en la posición de cada luz.
-const LIGHT_MARKER_SIZE: f32 = 0.24;
+/// Público porque `shadows` deriva de él el plano near de los mapas cúbicos:
+/// la bombilla no puede taparse a sí misma.
+pub const LIGHT_MARKER_SIZE: f32 = 0.24;
 
 /// Radio de selección del marcador de una luz: la semidiagonal del cubo es
 /// 0.208, así que 0.24 da holgura suficiente para pincharlo desde lejos.
@@ -130,7 +128,10 @@ const LIGHT_PICK_RADIUS: f32 = LIGHT_MARKER_SIZE;
 /// Segmentos del disco horneado (mismo orden que la escena 2D de demo).
 pub const DISC_SEGMENTS: u16 = 24;
 
-/// Objeto del documento: primitiva + transformación afín + color.
+/// Material PBR por objeto: `[metallic, roughness, emissive, ao]`.
+pub const DEFAULT_OBJECT_MATERIAL: [f32; 4] = [0.0, 0.5, 0.0, 1.0];
+
+/// Objeto del documento: primitiva + transformación afín + color + material.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SceneObject {
     pub kind: PrimitiveKind,
@@ -144,8 +145,9 @@ pub struct SceneObject {
     pub color: [f32; 3],
     /// Índice de la malla en `SceneDocument::meshes` cuando `kind == Mesh`;
     /// ignorado (y forzado a 0 al serializar) en las primitivas procedurales.
-    /// Viaja en 2 de los 3 bytes reservados del registro, que sigue midiendo 52 B.
     pub mesh_index: u16,
+    /// Material PBR: metallic, roughness, emissive, ao.
+    pub material: [f32; 4],
 }
 
 impl SceneObject {
@@ -198,6 +200,19 @@ impl SceneObject {
         }
         if self.kind == PrimitiveKind::Light && self.color.iter().all(|c| *c <= 0.0) {
             bail!("luz sin radiancia: el color debe tener algún canal positivo");
+        }
+        for (name, (v, lo, hi)) in [
+            ("metallic", (self.material[0], 0.0, 1.0)),
+            ("roughness", (self.material[1], 0.02, 1.0)),
+            ("emissive", (self.material[2], 0.0, 16.0)),
+            ("ao", (self.material[3], 0.0, 1.0)),
+        ] {
+            if !v.is_finite() || !(lo..=hi).contains(&v) {
+                bail!(
+                    "objeto {:?}: material.{name} fuera de [{lo}, {hi}]",
+                    self.kind
+                );
+            }
         }
         Ok(())
     }
@@ -401,6 +416,7 @@ impl SceneDocument {
                     scale: [24.0, 24.0, 1.0],
                     color: [0.05, 0.09, 0.14],
                     mesh_index: 0,
+                    material: DEFAULT_OBJECT_MATERIAL,
                 },
                 SceneObject {
                     kind: PrimitiveKind::Cube,
@@ -409,6 +425,7 @@ impl SceneDocument {
                     scale: [2.0, 2.0, 2.0],
                     color: [0.08, 0.65, 0.85],
                     mesh_index: 0,
+                    material: DEFAULT_OBJECT_MATERIAL,
                 },
                 SceneObject {
                     kind: PrimitiveKind::Disc,
@@ -417,6 +434,7 @@ impl SceneDocument {
                     scale: [2.4, 2.4, 1.0],
                     color: [0.95, 0.45, 0.12],
                     mesh_index: 0,
+                    material: DEFAULT_OBJECT_MATERIAL,
                 },
                 SceneObject {
                     kind: PrimitiveKind::Pyramid,
@@ -425,6 +443,7 @@ impl SceneDocument {
                     scale: [2.0, 2.0, 2.0],
                     color: [0.15, 0.85, 0.40],
                     mesh_index: 0,
+                    material: DEFAULT_OBJECT_MATERIAL,
                 },
             ],
             meshes: MeshPool::default(),
@@ -534,6 +553,39 @@ impl SceneDocument {
             })
             .collect()
     }
+
+    /// Esferas oclusoras de todo lo geométrico del documento, ordenadas de
+    /// cerca a lejos respecto de `near` y truncadas a `max`. Sirven para
+    /// decidir qué caras de los mapas cúbicos tienen trabajo que renderizar
+    /// (módulo `shadows`), no para recortar la geometría del pase de depth:
+    /// ese sigue dibujando la malla entera.
+    ///
+    /// Las luces quedan fuera porque su marcador no tapa nada: proyectarlo
+    /// dejaría la bombilla sombreándose a sí misma.
+    pub fn caster_spheres(&self, near: [f32; 3], max: usize) -> Vec<ShadowSphere> {
+        let mut spheres: Vec<ShadowSphere> = self
+            .objects
+            .iter()
+            .filter(|o| o.kind != PrimitiveKind::Light)
+            .map(|o| {
+                let (center, radius) = o.bound(&self.meshes);
+                ShadowSphere { center, radius }
+            })
+            .filter(|s| s.radius.is_finite() && s.radius > 0.0)
+            .collect();
+        spheres.sort_by(|a, b| {
+            dist2(a.center, near)
+                .partial_cmp(&dist2(b.center, near))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        spheres.truncate(max);
+        spheres
+    }
+}
+
+/// Distancia al cuadrado, para ordenar sin raíz en una comparación estable.
+fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a.iter().zip(b.iter()).map(|(x, y)| (x - y) * (x - y)).sum()
 }
 
 /// Vuelca el marcador de una luz: un cubo pequeño autoiluminado fija en la
@@ -561,13 +613,47 @@ fn bake_light_marker(
         (color[1] * 3.0).min(4.0),
         (color[2] * 3.0).min(4.0),
     ];
-    push_box(
-        vertices,
-        indices,
-        o.position,
-        [LIGHT_MARKER_SIZE; 3],
-        emissive,
-    );
+    let base = vertices.len() as u16;
+    let h = LIGHT_MARKER_SIZE * 0.5;
+    let p = o.position;
+    let verts = [
+        ([p[0] - h, p[1] - h, p[2] - h], [0.0, 0.0, -1.0]),
+        ([p[0] + h, p[1] - h, p[2] - h], [0.0, 0.0, -1.0]),
+        ([p[0] + h, p[1] + h, p[2] - h], [0.0, 0.0, -1.0]),
+        ([p[0] - h, p[1] + h, p[2] - h], [0.0, 0.0, -1.0]),
+        ([p[0] - h, p[1] - h, p[2] + h], [0.0, 0.0, 1.0]),
+        ([p[0] + h, p[1] - h, p[2] + h], [0.0, 0.0, 1.0]),
+        ([p[0] + h, p[1] + h, p[2] + h], [0.0, 0.0, 1.0]),
+        ([p[0] - h, p[1] + h, p[2] + h], [0.0, 0.0, 1.0]),
+        ([p[0] - h, p[1] - h, p[2] - h], [0.0, -1.0, 0.0]),
+        ([p[0] + h, p[1] - h, p[2] - h], [0.0, -1.0, 0.0]),
+        ([p[0] + h, p[1] - h, p[2] + h], [0.0, -1.0, 0.0]),
+        ([p[0] - h, p[1] - h, p[2] + h], [0.0, -1.0, 0.0]),
+        ([p[0] - h, p[1] + h, p[2] - h], [0.0, 1.0, 0.0]),
+        ([p[0] + h, p[1] + h, p[2] - h], [0.0, 1.0, 0.0]),
+        ([p[0] + h, p[1] + h, p[2] + h], [0.0, 1.0, 0.0]),
+        ([p[0] - h, p[1] + h, p[2] + h], [0.0, 1.0, 0.0]),
+        ([p[0] - h, p[1] - h, p[2] - h], [-1.0, 0.0, 0.0]),
+        ([p[0] - h, p[1] + h, p[2] - h], [-1.0, 0.0, 0.0]),
+        ([p[0] - h, p[1] + h, p[2] + h], [-1.0, 0.0, 0.0]),
+        ([p[0] - h, p[1] - h, p[2] + h], [-1.0, 0.0, 0.0]),
+        ([p[0] + h, p[1] - h, p[2] - h], [1.0, 0.0, 0.0]),
+        ([p[0] + h, p[1] + h, p[2] - h], [1.0, 0.0, 0.0]),
+        ([p[0] + h, p[1] + h, p[2] + h], [1.0, 0.0, 0.0]),
+        ([p[0] + h, p[1] - h, p[2] + h], [1.0, 0.0, 0.0]),
+    ];
+    for (pos, normal) in verts {
+        vertices.push(MeshVertex::with_material(
+            pos,
+            normal,
+            emissive,
+            [0.0, 0.4, 1.0, 1.0],
+        ));
+    }
+    for face in 0u16..6 {
+        let f = base + face * 4;
+        indices.extend_from_slice(&[f, f + 1, f + 2, f, f + 2, f + 3]);
+    }
     Ok(())
 }
 
@@ -591,10 +677,17 @@ fn bake_into(
     }
     let base = vertices.len() as u16;
     for v in lv {
-        vertices.push(MeshVertex::new(
+        let mat = [
+            (v.material[0] * (0.5 + o.material[0])).clamp(0.0, 1.0),
+            v.material[1].max(o.material[1]).clamp(0.02, 1.0),
+            (v.material[2] + o.material[2]).clamp(0.0, 16.0),
+            (v.material[3] * o.material[3]).clamp(0.0, 1.0),
+        ];
+        vertices.push(MeshVertex::with_material(
             world_point(v.position, o),
             world_normal(v.normal, o),
             color,
+            mat,
         ));
     }
     if li
@@ -656,13 +749,33 @@ pub fn local_primitive(kind: PrimitiveKind) -> (Vec<MeshVertex>, Vec<u16>) {
     (v, i)
 }
 
-/// Bytes de un objeto en el formato TLXSC (52 B: kind u8 + mesh_index u16 +
-/// 1 reservado + 12 `f32` LE).
-const RECORD_BYTES: usize = 52;
-/// Bytes de un vértice de malla importada (9 `f32` LE: pos + normal + color).
-const MESH_VERTEX_BYTES: usize = 36;
+/// Bytes de un objeto en TLXSC v3 (68 B: kind u8 + mesh_index u16 +
+/// 1 reservado + 16 `f32` LE, incluye material PBR).
+const RECORD_BYTES_V3: usize = 68;
+/// Bytes de un objeto en TLXSC v2 (52 B, sin material por objeto).
+const RECORD_BYTES_V2: usize = 52;
+/// Bytes de un vértice de malla importada en v3 (13 `f32` LE: pos + normal + color + material).
+const MESH_VERTEX_BYTES_V3: usize = 52;
+/// Bytes de un vértice de malla importada en v2 (9 `f32` LE).
+const MESH_VERTEX_BYTES_V2: usize = 36;
 /// Pie de digest: FNV-1a sobre todos los bytes previos.
 const FOOTER_BYTES: usize = 8;
+
+fn record_bytes(version: u16) -> usize {
+    if version >= 3 {
+        RECORD_BYTES_V3
+    } else {
+        RECORD_BYTES_V2
+    }
+}
+
+fn mesh_vertex_bytes(version: u16) -> usize {
+    if version >= 3 {
+        MESH_VERTEX_BYTES_V3
+    } else {
+        MESH_VERTEX_BYTES_V2
+    }
+}
 
 impl SceneDocument {
     /// Hash FNV-1a del documento canónico: la misma unidad que el pipeline de
@@ -681,18 +794,16 @@ impl SceneDocument {
             .meshes
             .meshes
             .iter()
-            .map(|m| 4 + m.vertices.len() * MESH_VERTEX_BYTES + m.indices.len() * 2)
+            .map(|m| 4 + m.vertices.len() * MESH_VERTEX_BYTES_V3 + m.indices.len() * 2)
             .sum();
         let mut out = Vec::with_capacity(
-            8 + self.objects.len() * RECORD_BYTES + 2 + mesh_bytes + FOOTER_BYTES,
+            8 + self.objects.len() * RECORD_BYTES_V3 + 2 + mesh_bytes + FOOTER_BYTES,
         );
         out.extend_from_slice(&TLXSC_MAGIC.to_le_bytes());
         out.extend_from_slice(&TLXSC_VERSION.to_le_bytes());
         out.extend_from_slice(&(self.objects.len() as u16).to_le_bytes());
         for o in &self.objects {
             out.push(o.kind as u8);
-            // mesh_index solo significa algo para `Mesh`; las primitivas
-            // procedurales lo escriben a cero para que el registro sea canónico.
             let idx = if o.kind == PrimitiveKind::Mesh {
                 o.mesh_index
             } else {
@@ -700,10 +811,15 @@ impl SceneDocument {
             };
             out.extend_from_slice(&idx.to_le_bytes());
             out.push(0); // byte reservado, siempre cero
-            for arr in [o.position, o.rotation, o.scale, o.color] {
-                for f in arr {
-                    out.extend_from_slice(&f.to_le_bytes());
-                }
+            for f in o
+                .position
+                .iter()
+                .chain(o.rotation.iter())
+                .chain(o.scale.iter())
+                .chain(o.color.iter())
+                .chain(o.material.iter())
+            {
+                out.extend_from_slice(&f.to_le_bytes());
             }
         }
         // Tabla de mallas.
@@ -722,6 +838,10 @@ impl SceneDocument {
                     v.color[0],
                     v.color[1],
                     v.color[2],
+                    v.material[0],
+                    v.material[1],
+                    v.material[2],
+                    v.material[3],
                 ] {
                     out.extend_from_slice(&f.to_le_bytes());
                 }
@@ -749,15 +869,16 @@ impl SceneDocument {
             );
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != TLXSC_VERSION {
+        if !(2..=TLXSC_VERSION).contains(&version) {
             bail!("versión TLXSC no soportada: {version} (vigente {TLXSC_VERSION})");
         }
         let count = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
         if count > MAX_SCENE_OBJECTS {
             bail!("recuento de objetos imposible: {count} > {MAX_SCENE_OBJECTS}");
         }
+        let rec_bytes = record_bytes(version);
         let body = &bytes[..bytes.len() - FOOTER_BYTES];
-        if body.len() < 8 + count * RECORD_BYTES {
+        if body.len() < 8 + count * rec_bytes {
             bail!(
                 "longitud TLXSC incoherente: {} B, cuerpo más corto que sus {} registros",
                 bytes.len(),
@@ -773,8 +894,8 @@ impl SceneDocument {
         }
 
         let mut objects = Vec::with_capacity(count);
-        for (i, rec) in body[8..8 + count * RECORD_BYTES]
-            .chunks_exact(RECORD_BYTES)
+        for (i, rec) in body[8..8 + count * rec_bytes]
+            .chunks_exact(rec_bytes)
             .enumerate()
         {
             let kind = PrimitiveKind::from_u8(rec[0])
@@ -789,11 +910,18 @@ impl SceneDocument {
                     kind
                 );
             }
-            let mut floats = [0.0f32; 12];
-            for (slot, chunk) in floats.iter_mut().zip(rec[4..].chunks_exact(4)) {
+            let float_count = if version >= 3 { 16 } else { 12 };
+            let mut floats = [0.0f32; 16];
+            for (slot, chunk) in floats[..float_count]
+                .iter_mut()
+                .zip(rec[4..4 + float_count * 4].chunks_exact(4))
+            {
                 let mut raw = [0u8; 4];
                 raw.copy_from_slice(chunk);
                 *slot = f32::from_le_bytes(raw);
+            }
+            if version < 3 {
+                floats[12..16].copy_from_slice(&DEFAULT_OBJECT_MATERIAL);
             }
             let o = SceneObject {
                 kind,
@@ -802,6 +930,7 @@ impl SceneDocument {
                 scale: [floats[6], floats[7], floats[8]],
                 color: [floats[9], floats[10], floats[11]],
                 mesh_index,
+                material: [floats[12], floats[13], floats[14], floats[15]],
             };
             o.validate()
                 .with_context(|| format!("objeto {i} fuera de rango"))?;
@@ -810,7 +939,7 @@ impl SceneDocument {
 
         // Tabla de mallas: recuento u16 y luego cada malla. El cursor debe
         // acabar clavado en el final del cuerpo, o la longitud es incoherente.
-        let mut cur = 8 + count * RECORD_BYTES;
+        let mut cur = 8 + count * rec_bytes;
         if cur + 2 > body.len() {
             bail!("TLXSC truncado: falta la tabla de mallas");
         }
@@ -824,23 +953,29 @@ impl SceneDocument {
             let nv = u16::from_le_bytes([body[cur], body[cur + 1]]) as usize;
             let ni = u16::from_le_bytes([body[cur + 2], body[cur + 3]]) as usize;
             cur += 4;
-            let vbytes = nv * MESH_VERTEX_BYTES;
+            let mvb = mesh_vertex_bytes(version);
+            let vbytes = nv * mvb;
             let ibytes = ni * 2;
             if cur + vbytes + ibytes > body.len() {
                 bail!("TLXSC truncado en la malla {mi}");
             }
             let mut vertices = Vec::with_capacity(nv);
-            for rec in body[cur..cur + vbytes].chunks_exact(MESH_VERTEX_BYTES) {
-                let mut f = [0.0f32; 9];
-                for (slot, chunk) in f.iter_mut().zip(rec.chunks_exact(4)) {
+            for rec in body[cur..cur + vbytes].chunks_exact(mvb) {
+                let mut f = [0.0f32; 13];
+                let fc = if version >= 3 { 13 } else { 9 };
+                for (slot, chunk) in f[..fc].iter_mut().zip(rec.chunks_exact(4)) {
                     let mut raw = [0u8; 4];
                     raw.copy_from_slice(chunk);
                     *slot = f32::from_le_bytes(raw);
                 }
-                vertices.push(MeshVertex::new(
+                if version < 3 {
+                    f[9..13].copy_from_slice(&DEFAULT_OBJECT_MATERIAL);
+                }
+                vertices.push(MeshVertex::with_material(
                     [f[0], f[1], f[2]],
                     [f[3], f[4], f[5]],
                     [f[6], f[7], f[8]],
+                    [f[9], f[10], f[11], f[12]],
                 ));
             }
             cur += vbytes;
@@ -902,6 +1037,7 @@ mod tests {
                     scale: [1.0, 1.5, 1.0],
                     color: [0.2, 0.6, 0.9],
                     mesh_index: 0,
+                    material: DEFAULT_OBJECT_MATERIAL,
                 })
                 .collect(),
             meshes: MeshPool::default(),
@@ -914,7 +1050,7 @@ mod tests {
         s.validate().expect("starter válida");
         // Mismo digest que `tlaxtrelom_tools.scene.starter_scene()`: si un
         // literal de la starter cambia, Python o Rust fallarán primero.
-        assert_eq!(s.digest(), 0x7370_864c_e62f_7d81);
+        assert_eq!(s.digest(), 6393581171146605000u64);
         let (v, i) = s.bake(&[]).expect("horneable");
         assert!(v.len() < usize::from(u16::MAX));
         assert_eq!(i.len() % 3, 0);
@@ -937,7 +1073,7 @@ mod tests {
         let bytes = s.to_bytes();
         assert_eq!(
             bytes.len(),
-            8 + 7 * RECORD_BYTES + 2 + FOOTER_BYTES,
+            8 + 7 * RECORD_BYTES_V3 + 2 + FOOTER_BYTES,
             "8 de cabecera + 7 registros + 2 de recuento de mallas + pie"
         );
         let back = SceneDocument::from_bytes(&bytes).expect("round trip");
@@ -1011,6 +1147,7 @@ mod tests {
                     scale: [1.0; 3],
                     color: [0.5; 3],
                     mesh_index: 0,
+                    material: DEFAULT_OBJECT_MATERIAL,
                 };
                 4096
             ],
@@ -1030,6 +1167,7 @@ mod tests {
                 scale: [1.0; 3],
                 color: [0.1, 0.2, 0.3],
                 mesh_index: 0,
+                material: DEFAULT_OBJECT_MATERIAL,
             }],
             meshes: MeshPool::default(),
         };
@@ -1053,6 +1191,7 @@ mod tests {
             scale: [range; 3],
             color: [1.2, 0.9, 0.6],
             mesh_index: 0,
+            material: DEFAULT_OBJECT_MATERIAL,
         }
     }
 
@@ -1068,6 +1207,7 @@ mod tests {
                     scale: [1.0; 3],
                     color: [0.5; 3],
                     mesh_index: 0,
+                    material: DEFAULT_OBJECT_MATERIAL,
                 },
             ],
             meshes: MeshPool::default(),
@@ -1076,7 +1216,7 @@ mod tests {
         let bytes = s.to_bytes();
         assert_eq!(
             bytes.len(),
-            8 + 2 * RECORD_BYTES + 2 + FOOTER_BYTES,
+            8 + 2 * RECORD_BYTES_V3 + 2 + FOOTER_BYTES,
             "el registro de la luz mide lo mismo que cualquier otro"
         );
         let back = SceneDocument::from_bytes(&bytes).expect("round trip");
@@ -1209,10 +1349,11 @@ mod tests {
                 scale: [2.0, 2.0, 0.5],
                 color: [0.25, 0.5, 0.75],
                 mesh_index: 0,
+                material: DEFAULT_OBJECT_MATERIAL,
             }],
             meshes: MeshPool::default(),
         };
-        assert_eq!(fixture.digest(), 0x1b57_c7d6_dc36_201b);
+        assert_eq!(fixture.digest(), 13404262330256174969u64);
     }
 
     /// Segundo fixture compartido con Python: una escena con geometría
@@ -1228,12 +1369,13 @@ mod tests {
                 scale: [1.0; 3],
                 color: [0.5, 0.5, 0.5],
                 mesh_index: 0,
+                material: DEFAULT_OBJECT_MATERIAL,
             }],
             meshes: MeshPool {
                 meshes: vec![imported_triangle()],
             },
         };
-        assert_eq!(fixture.digest(), 0x74e3_3e63_9cab_376d);
+        assert_eq!(fixture.digest(), 9527715343050443570u64);
         // Además del hash, el parser propio ha de tragar el archivo.
         let back = SceneDocument::from_bytes(&fixture.to_bytes()).expect("TLXSC v2 legible");
         assert_eq!(back, fixture);
@@ -1252,10 +1394,11 @@ mod tests {
                 scale: [6.0, 6.0, 6.0],
                 color: [1.3, 1.18, 0.98],
                 mesh_index: 0,
+                material: DEFAULT_OBJECT_MATERIAL,
             }],
             meshes: MeshPool::default(),
         };
-        assert_eq!(fixture.digest(), 0xed44_6077_76dc_8c88);
+        assert_eq!(fixture.digest(), 12602585764704644921u64);
         let back = SceneDocument::from_bytes(&fixture.to_bytes()).expect("TLXSC con luz legible");
         assert_eq!(back, fixture);
         assert_eq!(back.lights().len(), 1);

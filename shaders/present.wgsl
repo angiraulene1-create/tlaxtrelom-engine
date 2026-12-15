@@ -9,6 +9,8 @@ struct Present {
     resolution: vec2<f32>,
     time: f32,
     exposure: f32,
+    bloom: f32,
+    _pad: vec3<f32>,
 }
 
 @group(0) @binding(0) var hdr_texture: texture_2d<f32>;
@@ -41,13 +43,42 @@ fn dither(frag: vec2<f32>) -> f32 {
     return fract(52.9829189 * q.x * q.y) - 0.5;
 }
 
+fn sample_hdr(uv: vec2<f32>) -> vec3<f32> {
+    return max(textureSample(hdr_texture, hdr_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0))).rgb, vec3<f32>(0.0));
+}
+
+fn luminance(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let res = max(present.resolution, vec2<f32>(1.0, 1.0));
     let uv = frag.xy / res;
-    let hdr = max(textureSample(hdr_texture, hdr_sampler, uv).rgb, vec3<f32>(0.0));
-    let mapped = aces(hdr * max(present.exposure, 0.0));
-    // Cuantizar en lineal y dejar que el formato sRGB del swapchain haga la
-    // codificación: codificar dos veces oscurece toda la imagen.
+    let hdr = sample_hdr(uv);
+    var color = hdr;
+    if (present.bloom > 0.001) {
+        let t1 = 1.0 / res;
+        let t2 = t1 * 2.0;
+        var bloom = vec3<f32>(0.0);
+        var wsum = 0.0;
+        for (var y: i32 = -2; y <= 2; y = y + 1) {
+            for (var x: i32 = -2; x <= 2; x = x + 1) {
+                let w = exp(-0.22 * f32(x * x + y * y));
+                let s = sample_hdr(uv + vec2<f32>(f32(x), f32(y)) * t2);
+                let b = max(s - vec3<f32>(1.0), vec3<f32>(0.0));
+                bloom = bloom + b * w;
+                wsum = wsum + w;
+            }
+        }
+        bloom = bloom / max(wsum, 1.0e-4);
+        // realce fino
+        let b2 = max(sample_hdr(uv + vec2<f32>(t1.x, 0.0)) - vec3<f32>(1.0), vec3<f32>(0.0))
+               + max(sample_hdr(uv - vec2<f32>(t1.x, 0.0)) - vec3<f32>(1.0), vec3<f32>(0.0))
+               + max(sample_hdr(uv + vec2<f32>(0.0, t1.y)) - vec3<f32>(1.0), vec3<f32>(0.0))
+               + max(sample_hdr(uv - vec2<f32>(0.0, t1.y)) - vec3<f32>(1.0), vec3<f32>(0.0));
+        color = hdr + bloom * present.bloom + (b2 * 0.08 * present.bloom);
+    }
+    let mapped = aces(color * max(present.exposure, 0.0));
     return vec4<f32>(mapped + dither(frag.xy) / 255.0, 1.0);
 }
